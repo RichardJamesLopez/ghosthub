@@ -327,6 +327,7 @@ public enum WorkspaceSidebarRowIcon: Equatable, Sendable {
     case herdrSession
     case herdrTerminal
     case rexTerminal
+    case t3Thread
     case zellijSession
 
     public var systemImageName: String {
@@ -353,6 +354,8 @@ public enum WorkspaceSidebarRowIcon: Equatable, Sendable {
             return "terminal"
         case .rexTerminal:
             return "rectangle.split.2x1"
+        case .t3Thread:
+            return "bubble.left.and.text.bubble.right"
         case .zellijSession:
             return "rectangle.split.3x1"
         }
@@ -366,6 +369,7 @@ public enum WorkspaceSidebarSessionBackend: Int, CaseIterable, Comparable, Senda
     case herdrTerminal
     case herdrTUI
     case rex
+    case t3Thread
 
     public static func < (lhs: Self, rhs: Self) -> Bool {
         lhs.rawValue < rhs.rawValue
@@ -379,6 +383,7 @@ public enum WorkspaceSidebarSessionBackend: Int, CaseIterable, Comparable, Senda
         case .herdrTerminal: "herdr"
         case .herdrTUI: "herdr tui"
         case .rex: "rex"
+        case .t3Thread: "t3"
         }
     }
 
@@ -390,6 +395,7 @@ public enum WorkspaceSidebarSessionBackend: Int, CaseIterable, Comparable, Senda
         case .herdrTerminal: "Herdr terminal"
         case .herdrTUI: "Herdr TUI session"
         case .rex: "Rex window"
+        case .t3Thread: "T3 Code thread"
         }
     }
 }
@@ -458,16 +464,21 @@ public struct WorkspaceSidebarRow: Equatable, Identifiable, Sendable {
         case .herdrSession: .herdrTUI
         case let .backendTerminal(_, kind, _):
             kind == .rex ? .rex : .herdrTerminal
+        case .t3Thread:
+            .t3Thread
         case .host, .project, .worktree, .directoryWorkspace: nil
         }
     }
 
     /// Quiet text after a session's name. Herdr desktop panes in one tab
     /// share a `space / tab` title, so their address tells them apart; a
-    /// Rex window shows its session and pane count.
+    /// Rex window shows its session and pane count; a T3 thread shows its
+    /// project and PR/status metadata.
     public var sessionDetail: String? {
-        guard sessionBackend == .herdrTerminal || sessionBackend == .rex,
-              let subtitle, subtitle != title
+        guard sessionBackend == .herdrTerminal
+            || sessionBackend == .rex
+            || sessionBackend == .t3Thread,
+            let subtitle, subtitle != title
         else { return nil }
         return subtitle
     }
@@ -488,6 +499,12 @@ public struct WorkspaceSidebarRow: Equatable, Identifiable, Sendable {
                 hostID: hostID,
                 kind: kind,
                 address: address
+            )
+        case let .t3Thread(hostID, environmentID, threadID):
+            WorkspaceSidebarModel.t3ThreadOrderID(
+                hostID: hostID,
+                environmentID: environmentID,
+                threadID: threadID
             )
         case let .zellijSession(hostID, name):
             WorkspaceSidebarModel.zellijSessionOrderID(
@@ -927,6 +944,9 @@ public enum WorkspaceSidebarModel {
                         + host.backendTerminals.map {
                             backendTerminalRow($0, hostID: host.id)
                         }
+                        + host.t3Threads.map {
+                            t3ThreadRow($0, hostID: host.id)
+                        }
                         + host.zellijSessions.map {
                             zellijSessionRow($0, hostID: host.id)
                         },
@@ -1046,6 +1066,31 @@ public enum WorkspaceSidebarModel {
         name: String
     ) -> String {
         "zellij:\(hostID.uuidString):\(name)"
+    }
+
+    static func t3ThreadOrderID(
+        hostID: UUID,
+        environmentID: String,
+        threadID: String
+    ) -> String {
+        "t3:\(hostID.uuidString):\(environmentID):\(threadID)"
+    }
+
+    private static func t3ThreadRow(
+        _ thread: T3ThreadSummary,
+        hostID: UUID
+    ) -> WorkspaceSidebarRow {
+        WorkspaceSidebarRow(
+            target: .t3Thread(
+                hostID: hostID,
+                environmentID: thread.environmentID,
+                threadID: thread.threadID
+            ),
+            icon: .t3Thread,
+            title: thread.title,
+            subtitle: thread.detail,
+            sessionIsRunning: thread.isRunning
+        )
     }
 
     private static func zellijSessionRow(

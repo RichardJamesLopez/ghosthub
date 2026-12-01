@@ -805,6 +805,8 @@ struct WorkspaceWindow: View {
                 sceneModel.activeBorrowedZellijSelection,
                 activeBackendTerminal:
                 sceneModel.activeBackendTerminalSelection,
+                activeT3Thread:
+                sceneModel.activeT3ThreadSelection,
                 pendingHerdrSessions:
                 sceneModel.pendingHerdrSessionSelections,
                 sessionConnectionRecoveryRequest:
@@ -861,6 +863,9 @@ struct WorkspaceWindow: View {
                         onReconnectNow: actions.reconnectNow,
                         onReviewConnection: actions.reviewConnection
                     )
+                },
+                t3ThreadContentBuilder: { [sceneModel] host, thread in
+                    sceneModel.t3ThreadView(host: host, thread: thread)
                 },
                 settingsSheetBuilder: { settingsStore in
                     AnyView(
@@ -1083,6 +1088,12 @@ struct WorkspaceWindow: View {
                 },
                 closeBackendTerminal: { [sceneModel] selection in
                     sceneModel.closeBackendTerminal(selection)
+                },
+                openT3Thread: { [sceneModel] selection in
+                    sceneModel.openT3Thread(selection)
+                },
+                closeT3Thread: { [sceneModel] selection in
+                    sceneModel.closeT3Thread(selection)
                 },
                 createRexSession: { [sceneModel] hostID, label in
                     try await sceneModel.createRexWindow(
@@ -1391,6 +1402,8 @@ struct WorkspaceWindow: View {
                     sceneModel.activeBorrowedZellijSelection,
                     activeBackendTerminal:
                     sceneModel.activeBackendTerminalSelection,
+                    activeT3Thread:
+                    sceneModel.activeT3ThreadSelection,
                     in: sceneModel.snapshot
                 ),
                 customTitle: customWindowTitle,
@@ -1703,6 +1716,7 @@ struct WorkspaceWindow: View {
             activeHerdrSession: sceneModel.activeBorrowedHerdrSelection,
             activeZellijSession: sceneModel.activeBorrowedZellijSelection,
             activeBackendTerminal: sceneModel.activeBackendTerminalSelection,
+            activeT3Thread: sceneModel.activeT3ThreadSelection,
             in: sceneModel.snapshot
         )?.title ?? "Ghosthub"
     }

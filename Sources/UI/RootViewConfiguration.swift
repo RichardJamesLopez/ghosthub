@@ -27,6 +27,7 @@ public struct WorkspaceDisplayState {
     public let activeHerdrSession: WorkspaceHerdrSessionSelection?
     public let activeZellijSession: WorkspaceZellijSessionSelection?
     public let activeBackendTerminal: WorkspaceBackendTerminalSelection?
+    public let activeT3Thread: WorkspaceT3ThreadSelection?
     public let pendingHerdrSessions: Set<WorkspaceHerdrSessionSelection>
     public let sessionConnectionRecoveryRequest:
         SessionConnectionRecoveryRequest?
@@ -57,6 +58,7 @@ public struct WorkspaceDisplayState {
         activeHerdrSession: WorkspaceHerdrSessionSelection? = nil,
         activeZellijSession: WorkspaceZellijSessionSelection? = nil,
         activeBackendTerminal: WorkspaceBackendTerminalSelection? = nil,
+        activeT3Thread: WorkspaceT3ThreadSelection? = nil,
         pendingHerdrSessions: Set<WorkspaceHerdrSessionSelection> = [],
         sessionConnectionRecoveryRequest:
         SessionConnectionRecoveryRequest? = nil,
@@ -91,6 +93,7 @@ public struct WorkspaceDisplayState {
         self.activeHerdrSession = activeHerdrSession
         self.activeZellijSession = activeZellijSession
         self.activeBackendTerminal = activeBackendTerminal
+        self.activeT3Thread = activeT3Thread
         self.pendingHerdrSessions = pendingHerdrSessions
         self.sessionConnectionRecoveryRequest =
             sessionConnectionRecoveryRequest
@@ -126,6 +129,8 @@ public struct ContentBuilders {
     public let backendTerminalContentBuilder:
         ((HostSummary, WorkspaceBackendTerminalSelection, Bool, NativeSessionContentActions)
             -> AnyView?)?
+    public let t3ThreadContentBuilder:
+        ((HostSummary, WorkspaceT3ThreadSelection) -> AnyView?)?
     public let settingsSheetBuilder: ((SettingsStore) -> AnyView)?
     public let logViewerBuilder: (() -> AnyView?)?
     public let sshAuthenticationBuilder: ((UUID) -> AnyView?)?
@@ -143,6 +148,8 @@ public struct ContentBuilders {
         backendTerminalContentBuilder:
         ((HostSummary, WorkspaceBackendTerminalSelection, Bool, NativeSessionContentActions)
             -> AnyView?)? = nil,
+        t3ThreadContentBuilder:
+        ((HostSummary, WorkspaceT3ThreadSelection) -> AnyView?)? = nil,
         settingsSheetBuilder: ((SettingsStore) -> AnyView)? = nil,
         logViewerBuilder: (() -> AnyView?)? = nil,
         sshAuthenticationBuilder: ((UUID) -> AnyView?)? = nil,
@@ -154,6 +161,7 @@ public struct ContentBuilders {
         self.herdrSessionContentBuilder = herdrSessionContentBuilder
         self.zellijSessionContentBuilder = zellijSessionContentBuilder
         self.backendTerminalContentBuilder = backendTerminalContentBuilder
+        self.t3ThreadContentBuilder = t3ThreadContentBuilder
         self.settingsSheetBuilder = settingsSheetBuilder
         self.logViewerBuilder = logViewerBuilder
         self.sshAuthenticationBuilder = sshAuthenticationBuilder
@@ -479,6 +487,8 @@ public struct InteractionHandlers {
     public let cancelPendingZellijPresentation: (() -> Void)?
     public let openBackendTerminal: ((WorkspaceBackendTerminalSelection) async throws -> Void)?
     public let closeBackendTerminal: ((WorkspaceBackendTerminalSelection) -> Void)?
+    public let openT3Thread: ((WorkspaceT3ThreadSelection) -> Void)?
+    public let closeT3Thread: ((WorkspaceT3ThreadSelection) -> Void)?
     /// Opens a shell in a new Rex session on the host, optionally named,
     /// and returns its window for the sidebar to open.
     public let createRexSession:
@@ -608,6 +618,8 @@ public struct InteractionHandlers {
         cancelPendingZellijPresentation: (() -> Void)? = nil,
         openBackendTerminal: ((WorkspaceBackendTerminalSelection) async throws -> Void)? = nil,
         closeBackendTerminal: ((WorkspaceBackendTerminalSelection) -> Void)? = nil,
+        openT3Thread: ((WorkspaceT3ThreadSelection) -> Void)? = nil,
+        closeT3Thread: ((WorkspaceT3ThreadSelection) -> Void)? = nil,
         createRexSession:
         ((UUID, String?) async throws -> WorkspaceBackendTerminalSelection)? = nil,
         createRexWindow: (() async throws -> WorkspaceBackendTerminalSelection)? = nil,
@@ -720,6 +732,8 @@ public struct InteractionHandlers {
         self.cancelPendingZellijPresentation = cancelPendingZellijPresentation
         self.openBackendTerminal = openBackendTerminal
         self.closeBackendTerminal = closeBackendTerminal
+        self.openT3Thread = openT3Thread
+        self.closeT3Thread = closeT3Thread
         self.createRexSession = createRexSession
         self.createRexWindow = createRexWindow
         self.cancelPendingSessionOpens = cancelPendingSessionOpens

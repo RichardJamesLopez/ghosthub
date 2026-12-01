@@ -62,6 +62,7 @@ private enum WorkspaceSidebarDragItem: Equatable {
     case tmuxSession(hostID: UUID, name: String, socketName: String?)
     case herdrSession(hostID: UUID, name: String)
     case backendTerminal(hostID: UUID, kind: BackendTerminalKind, address: String)
+    case t3Thread(hostID: UUID, environmentID: String, threadID: String)
     case zellijSession(hostID: UUID, name: String)
 
     init?(rawValue: String) {
@@ -112,6 +113,21 @@ private enum WorkspaceSidebarDragItem: Equatable {
                 kind: kind == "rex" ? .rex : .herdrCore,
                 address: String(parts[2])
             )
+        case "t3":
+            guard parts.count == 3,
+                  let hostID = UUID(uuidString: String(parts[1]))
+            else { return nil }
+            let threadParts = parts[2].split(
+                separator: ":",
+                maxSplits: 1,
+                omittingEmptySubsequences: false
+            )
+            guard threadParts.count == 2 else { return nil }
+            self = .t3Thread(
+                hostID: hostID,
+                environmentID: String(threadParts[0]),
+                threadID: String(threadParts[1])
+            )
         case "zellij":
             guard parts.count == 3,
                   let hostID = UUID(uuidString: String(parts[1]))
@@ -139,6 +155,12 @@ private enum WorkspaceSidebarDragItem: Equatable {
             return WorkspaceSidebarModel.backendTerminalOrderID(
                 hostID: hostID, kind: kind, address: address
             )
+        case let .t3Thread(hostID, environmentID, threadID):
+            return WorkspaceSidebarModel.t3ThreadOrderID(
+                hostID: hostID,
+                environmentID: environmentID,
+                threadID: threadID
+            )
         case let .zellijSession(hostID, name):
             return "zellij:\(hostID.uuidString):\(name)"
         }
@@ -161,6 +183,12 @@ private enum WorkspaceSidebarDragItem: Equatable {
         case let .backendTerminal(hostID, kind, address):
             return WorkspaceSidebarModel.backendTerminalOrderID(
                 hostID: hostID, kind: kind, address: address
+            )
+        case let .t3Thread(hostID, environmentID, threadID):
+            return WorkspaceSidebarModel.t3ThreadOrderID(
+                hostID: hostID,
+                environmentID: environmentID,
+                threadID: threadID
             )
         case let .zellijSession(hostID, name):
             return WorkspaceSidebarModel.zellijSessionOrderID(
@@ -205,6 +233,7 @@ struct WorkspaceSidebarView: View {
     let activeTmuxSession: WorkspaceTmuxSessionSelection?
     let activeHerdrSession: WorkspaceHerdrSessionSelection?
     let activeBackendTerminal: WorkspaceBackendTerminalSelection?
+    let activeT3Thread: WorkspaceT3ThreadSelection?
     let activeZellijSession: WorkspaceZellijSessionSelection?
     let activeTmuxSessionIsConnected: Bool
     let connectedTmuxSessionIDs: Set<String>
@@ -221,6 +250,7 @@ struct WorkspaceSidebarView: View {
         (WorkspaceTmuxSessionSelection, WorkspaceSelection) -> Void
     let onOpenHerdrSession: (WorkspaceHerdrSessionSelection) -> Void
     let onOpenBackendTerminal: (WorkspaceBackendTerminalSelection) -> Void
+    let onOpenT3Thread: (WorkspaceT3ThreadSelection) -> Void
     let onOpenZellijSession: (WorkspaceZellijSessionSelection) -> Void
     let pendingHerdrSessions: Set<WorkspaceHerdrSessionSelection>
     let onRestartHerdrSession: (WorkspaceHerdrSessionSelection) -> Void
@@ -305,6 +335,7 @@ struct WorkspaceSidebarView: View {
         activeTmuxSession: WorkspaceTmuxSessionSelection? = nil,
         activeHerdrSession: WorkspaceHerdrSessionSelection? = nil,
         activeBackendTerminal: WorkspaceBackendTerminalSelection? = nil,
+        activeT3Thread: WorkspaceT3ThreadSelection? = nil,
         activeZellijSession: WorkspaceZellijSessionSelection? = nil,
         activeTmuxSessionIsConnected: Bool = false,
         connectedTmuxSessionIDs: Set<String> = [],
@@ -328,6 +359,9 @@ struct WorkspaceSidebarView: View {
         ) -> Void = { _ in },
         onOpenBackendTerminal: @escaping (
             WorkspaceBackendTerminalSelection
+        ) -> Void = { _ in },
+        onOpenT3Thread: @escaping (
+            WorkspaceT3ThreadSelection
         ) -> Void = { _ in },
         onOpenZellijSession: @escaping (
             WorkspaceZellijSessionSelection
@@ -418,6 +452,7 @@ struct WorkspaceSidebarView: View {
         self.activeTmuxSession = activeTmuxSession
         self.activeHerdrSession = activeHerdrSession
         self.activeBackendTerminal = activeBackendTerminal
+        self.activeT3Thread = activeT3Thread
         self.activeZellijSession = activeZellijSession
         self.activeTmuxSessionIsConnected = activeTmuxSessionIsConnected
         self.connectedTmuxSessionIDs = connectedTmuxSessionIDs
@@ -431,6 +466,7 @@ struct WorkspaceSidebarView: View {
         self.onOpenTmuxSession = onOpenTmuxSession
         self.onOpenHerdrSession = onOpenHerdrSession
         self.onOpenBackendTerminal = onOpenBackendTerminal
+        self.onOpenT3Thread = onOpenT3Thread
         self.onOpenZellijSession = onOpenZellijSession
         self.pendingHerdrSessions = pendingHerdrSessions
         self.onRestartHerdrSession = onRestartHerdrSession
@@ -1016,6 +1052,11 @@ struct WorkspaceSidebarView: View {
             case let .backendTerminal(hostID, kind, address): .backendTerminal(
                     hostID: hostID, kind: kind, address: address
                 )
+            case let .t3Thread(hostID, environmentID, threadID): .t3Thread(
+                    hostID: hostID,
+                    environmentID: environmentID,
+                    threadID: threadID
+                )
             case let .zellijSession(hostID, name): .zellijSession(hostID: hostID, name: name)
             default: nil
             }
@@ -1037,6 +1078,8 @@ struct WorkspaceSidebarView: View {
             .herdrSession(hostID: hostID, name: name)
         case let .backendTerminal(hostID, kind, address):
             .backendTerminal(hostID: hostID, kind: kind, address: address)
+        case let .t3Thread(hostID, environmentID, threadID):
+            .t3Thread(hostID: hostID, environmentID: environmentID, threadID: threadID)
         case let .zellijSession(hostID, name):
             .zellijSession(hostID: hostID, name: name)
         default:
@@ -1185,6 +1228,7 @@ struct WorkspaceSidebarView: View {
             activeTmuxSession: activeTmuxSession,
             activeHerdrSession: activeHerdrSession,
             activeBackendTerminal: activeBackendTerminal,
+            activeT3Thread: activeT3Thread,
             activeZellijSession: activeZellijSession
         )
         let isTmuxSessionWorking = tmuxSession.map {
@@ -1221,6 +1265,15 @@ struct WorkspaceSidebarView: View {
                     selection.select(row.target, in: snapshot, visibility: visibility)
                     onOpenBackendTerminal(WorkspaceBackendTerminalSelection(
                         hostID: hostID, kind: kind, address: address
+                    ))
+                    return
+                }
+                if case let .t3Thread(hostID, environmentID, threadID) = row.target {
+                    selection.select(row.target, in: snapshot, visibility: visibility)
+                    onOpenT3Thread(WorkspaceT3ThreadSelection(
+                        hostID: hostID,
+                        environmentID: environmentID,
+                        threadID: threadID
                     ))
                     return
                 }
@@ -1555,6 +1608,7 @@ struct WorkspaceSidebarView: View {
         activeTmuxSession: WorkspaceTmuxSessionSelection?,
         activeHerdrSession: WorkspaceHerdrSessionSelection?,
         activeBackendTerminal: WorkspaceBackendTerminalSelection? = nil,
+        activeT3Thread: WorkspaceT3ThreadSelection? = nil,
         activeZellijSession: WorkspaceZellijSessionSelection? = nil
     ) -> Bool {
         if case let .herdrSession(hostID, name) = row.target {
@@ -1566,6 +1620,13 @@ struct WorkspaceSidebarView: View {
         if case let .backendTerminal(hostID, kind, address) = row.target {
             return activeBackendTerminal == WorkspaceBackendTerminalSelection(
                 hostID: hostID, kind: kind, address: address
+            )
+        }
+        if case let .t3Thread(hostID, environmentID, threadID) = row.target {
+            return activeT3Thread == WorkspaceT3ThreadSelection(
+                hostID: hostID,
+                environmentID: environmentID,
+                threadID: threadID
             )
         }
         if case let .tmuxSession(hostID, name, socketName) = row.target {
@@ -1596,6 +1657,7 @@ struct WorkspaceSidebarView: View {
         return activeTmuxSession == nil
             && activeHerdrSession == nil
             && activeBackendTerminal == nil
+            && activeT3Thread == nil
             && activeZellijSession == nil
             && selection.navigationTarget == row.target
     }
@@ -1725,7 +1787,7 @@ struct WorkspaceSidebarView: View {
                 id: directoryWorkspaceID
             ) else { return nil }
             return WorkspaceSidebarModel.tmuxSessionSelection(for: workspace)
-        case .host, .project, .herdrSession, .backendTerminal, .zellijSession:
+        case .host, .project, .herdrSession, .backendTerminal, .t3Thread, .zellijSession:
             return nil
         }
     }
@@ -1783,6 +1845,7 @@ struct WorkspaceSidebarView: View {
                     activeTmuxSession: activeTmuxSession,
                     activeHerdrSession: activeHerdrSession,
                     activeBackendTerminal: activeBackendTerminal,
+                    activeT3Thread: activeT3Thread,
                     activeZellijSession: activeZellijSession
                 ),
                 isFocused: focusedWorktreeActionID == worktreeID
@@ -2541,6 +2604,13 @@ struct WorkspaceSidebarView: View {
                     hostID: host.id,
                     kind: $0.kind,
                     address: $0.address
+                )
+            }
+            ids += host.t3Threads.map {
+                WorkspaceSidebarModel.t3ThreadOrderID(
+                    hostID: host.id,
+                    environmentID: $0.environmentID,
+                    threadID: $0.threadID
                 )
             }
             ids += host.zellijSessions.map {

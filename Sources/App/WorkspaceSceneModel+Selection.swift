@@ -206,6 +206,13 @@ extension WorkspaceSceneModel {
                 hostID: active.hostID, kind: active.kind, address: active.address
             )
         }
+        if let active = activeT3ThreadSelection {
+            return .t3Thread(
+                hostID: active.hostID,
+                environmentID: active.environmentID,
+                threadID: active.threadID
+            )
+        }
         if let active = activeBorrowedTmuxSelection {
             if let worktreeID = active.worktreeID {
                 return .worktree(worktreeID)
@@ -376,6 +383,20 @@ extension WorkspaceSceneModel {
             updated.select(target, in: snapshot, visibility: worktreeVisibility)
             selectFromUser(updated)
             startBackendTerminalShortcutNavigation(terminal)
+            return true
+        case let .t3Thread(hostID, environmentID, threadID):
+            let thread = WorkspaceT3ThreadSelection(
+                hostID: hostID,
+                environmentID: environmentID,
+                threadID: threadID
+            )
+            guard snapshot.host(id: hostID)?.t3Threads.contains(
+                where: { $0.matches(thread) }
+            ) == true else { return false }
+            var updated = selection
+            updated.select(target, in: snapshot, visibility: worktreeVisibility)
+            selectFromUser(updated)
+            openT3Thread(thread)
             return true
         case .host, .project:
             return false

@@ -142,6 +142,9 @@ public struct RootView: View {
     private var activeBackendTerminal: WorkspaceBackendTerminalSelection? {
         display.activeBackendTerminal
     }
+    private var activeT3Thread: WorkspaceT3ThreadSelection? {
+        display.activeT3Thread
+    }
     public var body: some View {
         let _ = RenderWorkCounters.countRootBodyEvaluation()
         contentWithNotifications
@@ -460,6 +463,18 @@ public struct RootView: View {
                         pending: peerTakeoverNavigationSelection
                     ),
                     deactivate: { _ in deactivateBackendTerminal() }
+                )
+            )
+            .modifier(
+                HostRoutedSessionPresentationLifecycleModifier(
+                    selection: selection,
+                    activeSession: activeT3Thread,
+                    suppressesDeactivation:
+                    WorkspacePresentationLifecycle.isPeerTakeoverNavigation(
+                        selection,
+                        pending: peerTakeoverNavigationSelection
+                    ),
+                    deactivate: { _ in deactivateT3Thread() }
                 )
             )
             .onChange(of: selection) { _, newSelection in
@@ -786,6 +801,7 @@ public struct RootView: View {
             activeTmuxSession: activeTmuxSession,
             activeHerdrSession: activeHerdrSession,
             activeBackendTerminal: activeBackendTerminal,
+            activeT3Thread: activeT3Thread,
             activeZellijSession: activeZellijSession,
             activeTmuxSessionIsConnected:
             display.activeTmuxSessionIsConnected,
@@ -817,6 +833,9 @@ public struct RootView: View {
             onOpenBackendTerminal: { terminal in
                 activateBackendTerminal(terminal)
             },
+            onOpenT3Thread: { thread in
+                activateT3Thread(thread)
+            },
             onOpenZellijSession: { session in
                 activateZellijSession(session)
             },
@@ -830,6 +849,7 @@ public struct RootView: View {
                 handlers.cancelPendingZellijPresentation?()
                 deactivateZellijSession()
                 deactivateBackendTerminal()
+                deactivateT3Thread()
             },
             onRequestKillTmuxSession: requestSessionKill,
             onRequestRenameTmuxSession: requestSessionRename,
@@ -1174,6 +1194,16 @@ public struct RootView: View {
                 ))
             }
         )
+    }
+
+    private func activateT3Thread(
+        _ thread: WorkspaceT3ThreadSelection
+    ) {
+        sessionNavigationRevision &+= 1
+        peerTakeoverNavigationSelection = WorkspaceSelection(
+            selectedHostID: thread.hostID
+        )
+        handlers.openT3Thread?(thread)
     }
 
     private func startHerdrSessionActivation(
@@ -2066,6 +2096,11 @@ public struct RootView: View {
         handlers.closeBackendTerminal?(previous)
     }
 
+    private func deactivateT3Thread() {
+        guard let previous = activeT3Thread else { return }
+        handlers.closeT3Thread?(previous)
+    }
+
     private func deactivateHerdrSession(
         _ expected: WorkspaceHerdrSessionSelection
     ) {
@@ -2145,36 +2180,46 @@ public struct RootView: View {
         if activeTmuxSession == nil,
            activeHerdrSession == nil,
            activeZellijSession == nil,
-           let activeBackendTerminal,
-           let host = snapshot.host(id: activeBackendTerminal.hostID),
-           let view = content.backendTerminalContentBuilder?(
-               host,
-               activeBackendTerminal,
-               isSidebarTransitioning,
-               NativeSessionContentActions(
-                   reconnectNow: {
-                       handlers.reconnectActiveBackendTerminalNow?()
-                   },
-                   reviewConnection: {
-                       reviewSSHHostKey(
-                           host.id,
-                           inventoryWarning: sessionRecoveryWarning(
-                               for: host.id
-                           ),
-                           sessionRecoveryRequestID:
-                           sessionRecoveryRequestRouter.recoveryRequestID(
-                               for: host.id,
-                               activeRequest:
-                               display.sessionConnectionRecoveryRequest
-                           )
-                       )
-                   }
-               )
-           ) {
+           activeBackendTerminal == nil,
+           let activeT3Thread,
+           let host = snapshot.host(id: activeT3Thread.hostID),
+           let view = content.t3ThreadContentBuilder?(host, activeT3Thread) {
+            view
+        } else if activeTmuxSession == nil,
+                  activeHerdrSession == nil,
+                  activeZellijSession == nil,
+                  activeT3Thread == nil,
+                  let activeBackendTerminal,
+                  let host = snapshot.host(id: activeBackendTerminal.hostID),
+                  let view = content.backendTerminalContentBuilder?(
+                      host,
+                      activeBackendTerminal,
+                      isSidebarTransitioning,
+                      NativeSessionContentActions(
+                          reconnectNow: {
+                              handlers.reconnectActiveBackendTerminalNow?()
+                          },
+                          reviewConnection: {
+                              reviewSSHHostKey(
+                                  host.id,
+                                  inventoryWarning: sessionRecoveryWarning(
+                                      for: host.id
+                                  ),
+                                  sessionRecoveryRequestID:
+                                  sessionRecoveryRequestRouter.recoveryRequestID(
+                                      for: host.id,
+                                      activeRequest:
+                                      display.sessionConnectionRecoveryRequest
+                                  )
+                              )
+                          }
+                      )
+                  ) {
             view
         } else if activeTmuxSession == nil,
                   activeHerdrSession == nil,
                   activeBackendTerminal == nil,
+                  activeT3Thread == nil,
                   let activeZellijSession,
                   let host = snapshot.host(id: activeZellijSession.hostID),
                   let view = content.zellijSessionContentBuilder?(
@@ -2205,6 +2250,7 @@ public struct RootView: View {
         } else if activeTmuxSession == nil,
                   activeZellijSession == nil,
                   activeBackendTerminal == nil,
+                  activeT3Thread == nil,
                   let activeHerdrSession,
                   let host = snapshot.host(id: activeHerdrSession.hostID),
                   let view = content.herdrSessionContentBuilder?(
@@ -2235,6 +2281,7 @@ public struct RootView: View {
         } else if activeHerdrSession == nil,
                   activeZellijSession == nil,
                   activeBackendTerminal == nil,
+                  activeT3Thread == nil,
                   let presentedSession = selectedWorktreeTmuxSession
                   ?? activeTmuxSession,
                   let host = snapshot.host(id: presentedSession.hostID),
@@ -2320,6 +2367,7 @@ public struct RootView: View {
                               && $0.herdrSessions.isEmpty
                               && $0.zellijSessions.isEmpty
                               && $0.backendTerminals.isEmpty
+                              && $0.t3Threads.isEmpty
                       }) {
                 VStack(spacing: 14) {
                     Text("Welcome to Ghosthub")
@@ -2482,6 +2530,13 @@ public struct RootView: View {
                 address: terminal.address
             ))
             activateBackendTerminal(terminal)
+        case let .openT3Thread(thread):
+            selectWorkspace(.t3Thread(
+                hostID: thread.hostID,
+                environmentID: thread.environmentID,
+                threadID: thread.threadID
+            ))
+            activateT3Thread(thread)
         case let .openZellijSession(zellijSession):
             selectWorkspace(.zellijSession(
                 hostID: zellijSession.hostID,
@@ -2721,6 +2776,10 @@ public struct RootView: View {
         }
         if activeBackendTerminal != nil {
             deactivateBackendTerminal()
+            return
+        }
+        if activeT3Thread != nil {
+            deactivateT3Thread()
             return
         }
         if WorkspacePresentationLifecycle.closeBorrowedSessionIfActive(

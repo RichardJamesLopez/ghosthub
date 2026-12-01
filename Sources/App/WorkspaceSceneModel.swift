@@ -249,6 +249,11 @@ final class WorkspaceSceneModel: ObservableObject {
     // Backend terminals (Herdr Core and Rex); see the extension at the end
     // of this file.
     private var backendTerminalsByHost: [UUID: [BackendTerminalSummary]] = [:]
+    private var t3ThreadsByHost: [UUID: [T3ThreadSummary]] = [:]
+    private var t3ThreadFreshHostIDs: Set<UUID> = []
+    private var t3CodeDiscoveryGeneration = 0
+    private var t3CodeDiscoveryTask: Task<Void, Never>?
+    private let t3CodeDiscovery: @Sendable () async -> T3CodeDiscoveryResult
     /// Whether each host's last Rex listing found a running server.
     private var rexAvailabilityByHost: [UUID: Bool] = [:]
     private var backendTerminalDiscoveryFailuresByHost: [UUID: String] = [:]
@@ -451,6 +456,8 @@ final class WorkspaceSceneModel: ObservableObject {
     private var activeBorrowedZellijHandle: BorrowedZellijSessionHandle?
     @Published private var backendTerminalConnectionStates: [UUID: ConnectionState] = [:]
     @Published private(set) var activeBackendTerminalSelection: WorkspaceBackendTerminalSelection?
+    @Published private(set) var activeT3ThreadSelection: WorkspaceT3ThreadSelection?
+    private var t3ThreadWebViewModel: T3ThreadWebViewModel?
     @Published private(set) var activeBackendTerminalRecoveryState:
         NativeSessionRecoveryState?
     private var activeBackendTerminalHandle: BorrowedBackendTerminalHandle?
@@ -500,6 +507,9 @@ final class WorkspaceSceneModel: ObservableObject {
             return nativeBackendTerminalCoordinator.surface(
                 handle: activeBackendTerminalHandle
             )
+        }
+        if activeT3ThreadSelection != nil {
+            return nil
         }
         if let openController = entries.first(where: {
             $0.view.terminalFindController.isOpen
@@ -1501,6 +1511,9 @@ final class WorkspaceSceneModel: ObservableObject {
         backendTerminalDiscovery: @escaping BackendTerminalDiscovery = { host in
             await BackendTerminalInventoryClient().discover(on: host)
         },
+        t3CodeDiscovery: @escaping @Sendable () async -> T3CodeDiscoveryResult = {
+            await T3CodeInventoryClient().discoverLocalThreads()
+        },
         backendTerminalValidationDiscovery:
         @escaping BackendTerminalValidationDiscovery = { host, kind, arguments in
             await BlockingTask.run(priority: .userInitiated) {
@@ -1746,6 +1759,7 @@ final class WorkspaceSceneModel: ObservableObject {
         self.kwtSessionClient = kwtSessionClient
         self.savedTmuxSessionRestores = savedTmuxSessionRestores
         self.backendTerminalDiscovery = backendTerminalDiscovery
+        self.t3CodeDiscovery = t3CodeDiscovery
         self.backendTerminalValidationDiscovery = backendTerminalValidationDiscovery
         self.rexWindowCreation = rexWindowCreation
         self.zellijSessionValidationDiscovery =
@@ -2277,7 +2291,8 @@ final class WorkspaceSceneModel: ObservableObject {
     ) {
         guard state.navigation != nil || state.tmux != nil
             || state.herdr != nil || state.zellij != nil
-            || state.backendTerminal != nil else { return }
+            || state.backendTerminal != nil
+            || state.t3Thread != nil else { return }
         if let launchIntent {
             pendingRestorationLaunchIntent = launchIntent
         } else if pendingRestoration?.windowID != state.windowID {
@@ -2339,6 +2354,7 @@ final class WorkspaceSceneModel: ObservableObject {
             activeHerdr: activeBorrowedHerdrSelection,
             activeZellij: activeBorrowedZellijSelection,
             activeBackendTerminal: activeBackendTerminalSelection,
+            activeT3Thread: activeT3ThreadSelection,
             snapshot: snapshot
         )
     }
@@ -2419,6 +2435,7 @@ final class WorkspaceSceneModel: ObservableObject {
             herdrFreshHostIDs: herdrFreshHostIDs,
             zellijFreshHostIDs: zellijFreshHostIDs,
             backendTerminalFreshHostIDs: backendTerminalFreshHostIDs,
+            t3ThreadFreshHostIDs: t3ThreadFreshHostIDs,
             pendingHerdrSessions: pendingHerdrSessionSelections
         ) {
         case .invalid:
@@ -2460,6 +2477,9 @@ final class WorkspaceSceneModel: ObservableObject {
                     expectedState: pendingRestoration
                 )
                 return
+            case let .t3Thread(thread):
+                applyRestoredSelection(resolvedSelection)
+                openT3Thread(thread)
             case nil:
                 applyRestoredSelection(resolvedSelection)
             }
@@ -2920,10 +2940,15 @@ final class WorkspaceSceneModel: ObservableObject {
         activeBorrowedZellijSelection = nil
         activeBorrowedZellijHandle = nil
         backendTerminalDiscoveryTask?.cancel()
+        t3CodeDiscoveryTask?.cancel()
+        t3CodeDiscoveryTask = nil
         backendTerminalRestorationTask?.cancel()
         backendTerminalReconnectSupervisor.cancel()
         activeBackendTerminalSelection = nil
         activeBackendTerminalHandle = nil
+        activeT3ThreadSelection = nil
+        t3ThreadWebViewModel?.shutdown()
+        t3ThreadWebViewModel = nil
         rexWindowLaunchTask?.cancel()
         rexWindowLaunchTask = nil
         let rexWindow = activeRexWindow
@@ -4451,6 +4476,9 @@ final class WorkspaceSceneModel: ObservableObject {
         backendTerminalsByHost = backendTerminalsByHost.filter {
             retainedHerdrHostIDs.contains($0.key)
         }
+        t3ThreadsByHost = t3ThreadsByHost.filter {
+            retainedHerdrHostIDs.contains($0.key)
+        }
         rexAvailabilityByHost = rexAvailabilityByHost.filter {
             retainedHerdrHostIDs.contains($0.key)
         }
@@ -4487,6 +4515,7 @@ final class WorkspaceSceneModel: ObservableObject {
             tmuxSessionsByHost: tmuxSessionsByHost,
             herdrSessionsByHost: herdrSessionsByHost,
             backendTerminalsByHost: backendTerminalsByHost,
+            t3ThreadsByHost: t3ThreadsByHost,
             zellijSessionsByHost: zellijSessionsByHost,
             herdrAvailabilityByHost: herdrAvailabilityByHost,
             zellijAvailabilityByHost: zellijAvailabilityByHost,
@@ -4527,6 +4556,10 @@ final class WorkspaceSceneModel: ObservableObject {
             ),
             backendTerminalsByHost: hostScopedValue(
                 backendTerminalsByHost,
+                hostID: hostID
+            ),
+            t3ThreadsByHost: hostScopedValue(
+                t3ThreadsByHost,
                 hostID: hostID
             ),
             zellijSessionsByHost: hostScopedValue(
@@ -5940,6 +5973,7 @@ final class WorkspaceSceneModel: ObservableObject {
             tmuxSessionsByHost: tmuxSessionsByHost,
             herdrSessionsByHost: herdrSessionsByHost,
             backendTerminalsByHost: backendTerminalsByHost,
+            t3ThreadsByHost: t3ThreadsByHost,
             zellijSessionsByHost: zellijSessionsByHost,
             herdrAvailabilityByHost: herdrAvailabilityByHost,
             zellijAvailabilityByHost: zellijAvailabilityByHost,
@@ -6020,16 +6054,19 @@ final class WorkspaceSceneModel: ObservableObject {
         guard !isShutDown else { return }
         herdrFreshHostIDs.removeAll()
         backendTerminalFreshHostIDs.removeAll()
+        t3ThreadFreshHostIDs.removeAll()
         for host in inventoryHosts.values where Self.supportsHerdr(host) {
             herdrSessionProbeBroker.invalidateSessions(on: host)
         }
         scheduleBackendTerminalDiscovery(restarting: true)
+        scheduleT3CodeDiscovery(restarting: true)
         scheduleHerdrSessionDiscovery()
     }
 
     private func scheduleHerdrSessionDiscovery() {
         guard !isShutDown, herdrDiscoveryEnabled else { return }
         scheduleBackendTerminalDiscovery()
+        scheduleT3CodeDiscovery()
         let targets = inventoryHosts.filter {
             Self.supportsHerdr($0.value)
         }
@@ -6615,6 +6652,7 @@ final class WorkspaceSceneModel: ObservableObject {
             || !tmuxSessionsByHost.isEmpty
             || herdrSessionsByHost.values.contains { !$0.isEmpty }
             || backendTerminalsByHost.values.contains { !$0.isEmpty }
+            || t3ThreadsByHost.values.contains { !$0.isEmpty }
             || zellijSessionsByHost.values.contains { !$0.isEmpty }
         let hasPendingSources = isKwtInventoryLoading
             || isTmuxDiscoveryLoading
@@ -6841,6 +6879,10 @@ final class WorkspaceSceneModel: ObservableObject {
             activeBackendTerminalSelection = nil
             activeBackendTerminalHandle = nil
             activeBackendTerminalRouteIdentity = nil
+        }
+        if let active = activeT3ThreadSelection,
+           hostIDs.contains(active.hostID) {
+            closeT3Thread(active)
         }
         zellijKillAuthorities = zellijKillAuthorities.filter {
             !hostIDs.contains($0.value.hostID)
@@ -9636,6 +9678,7 @@ final class WorkspaceSceneModel: ObservableObject {
         guard activeBorrowedTmuxSelection == nil,
               activeBorrowedHerdrSelection == nil,
               activeBackendTerminalSelection == nil,
+              activeT3ThreadSelection == nil,
               activeBorrowedZellijSelection == nil
               || activeBorrowedZellijSelection == selection
         else { return }
@@ -16168,6 +16211,7 @@ extension WorkspaceSceneModel {
         if let activeZellij = activeBorrowedZellijSelection {
             closeBorrowedZellijSession(activeZellij)
         }
+        closeActiveT3Thread()
         if let active = activeBackendTerminalSelection, active != selection {
             closeBackendTerminal(active)
         }
@@ -16316,6 +16360,7 @@ extension WorkspaceSceneModel {
         if let active = activeBackendTerminalSelection {
             closeBackendTerminal(active)
         }
+        closeActiveT3Thread()
     }
 
     /// Reattaches when the terminal still exists on the route it was opened
@@ -17138,5 +17183,123 @@ extension WorkspaceSceneModel {
             }
             self?.refreshSavedTmuxSessions(hostID: hostID)
         }
+    }
+}
+
+extension WorkspaceSceneModel {
+    private func scheduleT3CodeDiscovery(restarting: Bool = false) {
+        guard !isShutDown, herdrDiscoveryEnabled else { return }
+        guard let localHostID = inventoryHosts.first(where: { $0.value == .local })?.key else {
+            return
+        }
+        if !restarting, t3CodeDiscoveryTask != nil {
+            return
+        }
+        t3CodeDiscoveryGeneration += 1
+        let generation = t3CodeDiscoveryGeneration
+        t3CodeDiscoveryTask?.cancel()
+        let discovery = t3CodeDiscovery
+        t3CodeDiscoveryTask = Task { [weak self] in
+            let result = await discovery()
+            guard let self, !Task.isCancelled,
+                  generation == t3CodeDiscoveryGeneration
+            else { return }
+            t3CodeDiscoveryTask = nil
+            applyT3CodeDiscovery(result, hostID: localHostID)
+        }
+    }
+
+    private func applyT3CodeDiscovery(
+        _ result: T3CodeDiscoveryResult,
+        hostID: UUID
+    ) {
+        switch result {
+        case let .available(threads):
+            t3ThreadsByHost[hostID] = threads
+            t3ThreadFreshHostIDs.insert(hostID)
+        case .unavailable:
+            t3ThreadsByHost[hostID] = []
+            t3ThreadFreshHostIDs.insert(hostID)
+        case .failure:
+            // Keep the last thread listing across a transient failure.
+            t3ThreadFreshHostIDs.insert(hostID)
+        }
+        applyRuntimeInventoryOverlayIfNeeded(hostID: hostID)
+        updateWorkspaceInventoryState()
+        attemptPendingRestoration()
+    }
+
+    func openT3Thread(_ selection: WorkspaceT3ThreadSelection) {
+        guard !isShutDown else { return }
+        if activeT3ThreadSelection == selection, t3ThreadWebViewModel?.selection == selection {
+            return
+        }
+        if let activeTmux = activeBorrowedTmuxSelection {
+            hideBorrowedTmuxSession(activeTmux)
+        }
+        if let activeHerdr = activeBorrowedHerdrSelection {
+            closeBorrowedHerdrSession(activeHerdr)
+        }
+        if let activeZellij = activeBorrowedZellijSelection {
+            closeBorrowedZellijSession(activeZellij)
+        }
+        if let activeBackend = activeBackendTerminalSelection {
+            closeBackendTerminal(activeBackend)
+        }
+        t3ThreadWebViewModel?.shutdown()
+        t3ThreadWebViewModel = nil
+
+        activeT3ThreadSelection = selection
+        if let thread = snapshot.host(id: selection.hostID)?.t3Threads.first(
+            where: { $0.matches(selection) }
+        ), let threadURL = thread.threadURL {
+            t3ThreadWebViewModel = T3ThreadWebViewModel(
+                selection: selection,
+                threadURL: threadURL,
+                serverOrigin: thread.serverOrigin,
+                title: thread.title
+            )
+        }
+    }
+
+    func closeT3Thread(_ selection: WorkspaceT3ThreadSelection) {
+        guard activeT3ThreadSelection == selection else { return }
+        activeT3ThreadSelection = nil
+        t3ThreadWebViewModel?.shutdown()
+        t3ThreadWebViewModel = nil
+    }
+
+    private func closeActiveT3Thread() {
+        if let active = activeT3ThreadSelection {
+            closeT3Thread(active)
+        }
+    }
+
+    func t3ThreadView(
+        host: HostSummary,
+        thread: WorkspaceT3ThreadSelection
+    ) -> AnyView? {
+        guard activeT3ThreadSelection == thread else { return nil }
+        if let model = t3ThreadWebViewModel, model.selection == thread {
+            return AnyView(T3ThreadWebView(model: model))
+        }
+        guard let summary = host.t3Threads.first(where: { $0.matches(thread) }),
+              let threadURL = summary.threadURL
+        else {
+            return AnyView(
+                ContentUnavailableView(
+                    "T3 Code thread unavailable",
+                    systemImage: "bubble.left.and.text.bubble.right"
+                )
+            )
+        }
+        let model = T3ThreadWebViewModel(
+            selection: thread,
+            threadURL: threadURL,
+            serverOrigin: summary.serverOrigin,
+            title: summary.title
+        )
+        t3ThreadWebViewModel = model
+        return AnyView(T3ThreadWebView(model: model))
     }
 }
