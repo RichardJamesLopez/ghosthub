@@ -847,8 +847,9 @@ actor T3CodeSessionCookieStore {
         let isSecure: Bool
         let isHTTPOnly: Bool
         let routeIdentity: String?
+        let environmentID: String?
 
-        init(cookie: HTTPCookie, routeIdentity: String? = nil) {
+        init(cookie: HTTPCookie, routeIdentity: String, environmentID: String) {
             name = cookie.name
             value = cookie.value
             domain = cookie.domain
@@ -857,6 +858,7 @@ actor T3CodeSessionCookieStore {
             isSecure = cookie.isSecure
             isHTTPOnly = cookie.isHTTPOnly
             self.routeIdentity = routeIdentity
+            self.environmentID = environmentID
         }
 
         func makeHTTPCookie(for originURL: URL) -> HTTPCookie? {
@@ -892,19 +894,34 @@ actor T3CodeSessionCookieStore {
             .appendingPathComponent("t3-sessions.json")
     }
 
+    /// Returns `.some(routeIdentity)` when an entry exists for `hostKey`
+    /// (with `nil` inside when the stored entry lacks route ownership), or
+    /// `.none` when no entry exists.
+    func storedRouteIdentity(forHostKey hostKey: String) -> String?? {
+        guard let map = readMap(), let stored = map[hostKey] else {
+            return .none
+        }
+        return .some(stored.routeIdentity)
+    }
+
     func loadCookie(
         forHostKey hostKey: String,
         originURL: URL,
-        expectedRouteIdentity: String? = nil
+        expectedRouteIdentity: String,
+        expectedEnvironmentID: String
     ) -> HTTPCookie? {
         guard let map = readMap(),
               let stored = map[hostKey]
         else {
             return nil
         }
-        if let expectedRouteIdentity,
-           let storedRoute = stored.routeIdentity,
-           storedRoute != expectedRouteIdentity {
+        guard let storedRoute = stored.routeIdentity,
+              !storedRoute.isEmpty,
+              storedRoute == expectedRouteIdentity,
+              let storedEnv = stored.environmentID,
+              !storedEnv.isEmpty,
+              storedEnv == expectedEnvironmentID
+        else {
             return nil
         }
         if let expiresAt = stored.expiresAt, expiresAt <= Date() {
@@ -916,10 +933,15 @@ actor T3CodeSessionCookieStore {
     func saveCookie(
         _ cookie: HTTPCookie,
         forHostKey hostKey: String,
-        routeIdentity: String? = nil
+        routeIdentity: String,
+        environmentID: String
     ) {
         var map = readMap() ?? [:]
-        map[hostKey] = StoredCookie(cookie: cookie, routeIdentity: routeIdentity)
+        map[hostKey] = StoredCookie(
+            cookie: cookie,
+            routeIdentity: routeIdentity,
+            environmentID: environmentID
+        )
         writeMap(map)
     }
 
@@ -947,16 +969,12 @@ actor T3CodeSessionCookieStore {
 }
 
 /// Per-host T3 Code coordinator. Owns server probing, an optional SSH loopback
-/// tunnel, persistent cookie reuse against `~/.ghosthub/t3-sessions.json` and
-/// the host's dedicated WebKit data store, and single-flight pairing.
+/// tunnel, ownership-verified persistent cookie reuse against
+/// `~/.ghosthub/t3-sessions.json`, isolated WebKit cookie sync, and
+/// single-flight pairing.
 actor T3CodeHostEndpoint {
     private struct SessionStatusResponse: Decodable {
-        struct AuthMetadata: Decodable {
-            let sessionCookieName: String?
-        }
-
         let authenticated: Bool
-        let auth: AuthMetadata?
     }
 
     private enum ShellFetchError: Error {
@@ -971,6 +989,8 @@ actor T3CodeHostEndpoint {
         _ commandLease: KwtSSHCommandLease
     ) async throws -> any T3CodeSSHTunneling
 
+    typealias WebsiteDataStoreProvider = @MainActor @Sendable () -> WKWebsiteDataStore
+
     let hostKey: String
     let dataStoreIdentifier: UUID
 
@@ -979,6 +999,7 @@ actor T3CodeHostEndpoint {
     private let cookieStore: T3CodeSessionCookieStore
     private let tunnelOpener: TunnelOpener
     private let usesWebKitCookieStore: Bool
+    private let websiteDataStoreProvider: WebsiteDataStoreProvider
 
     private var activeTunnel: (any T3CodeSSHTunneling)?
     private var activeDestinationKey: String?
@@ -1001,7 +1022,8 @@ actor T3CodeHostEndpoint {
         commandLease: KwtSSHCommandLease = KwtSSHCommandLease(),
         cookieStore: T3CodeSessionCookieStore = .shared,
         tunnelOpener: @escaping TunnelOpener = T3CodeSSHTunnel.open,
-        usesWebKitCookieStore: Bool = true
+        usesWebKitCookieStore: Bool = true,
+        websiteDataStoreProvider: WebsiteDataStoreProvider? = nil
     ) {
         self.hostKey = hostKey
         dataStoreIdentifier = T3CodeHostDataStoreIdentifier.uuid(forHostKey: hostKey)
@@ -1010,6 +1032,9 @@ actor T3CodeHostEndpoint {
         self.cookieStore = cookieStore
         self.tunnelOpener = tunnelOpener
         self.usesWebKitCookieStore = usesWebKitCookieStore
+        self.websiteDataStoreProvider = websiteDataStoreProvider ?? {
+            T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+        }
     }
 
     static func supports(_ host: CommandHost) -> Bool {
@@ -1052,9 +1077,18 @@ actor T3CodeHostEndpoint {
         destinationKey: String,
         routeIdentity: String
     ) async {
-        if let current = activeRouteIdentity, current != routeIdentity {
-            await retire(removePersistedCookie: true)
-            activeDestinationKey = destinationKey
+        if let current = activeRouteIdentity {
+            if current != routeIdentity {
+                await retire(removePersistedCookie: true)
+                activeDestinationKey = destinationKey
+            }
+        } else if let persistedRoute = await cookieStore.storedRouteIdentity(forHostKey: hostKey),
+                  persistedRoute != routeIdentity {
+            // Cold launch after an SSH alias was repointed (or an older stored
+            // record without verified route ownership): discard both persisted
+            // and WebKit cookies before any validation or navigation occurs.
+            await cookieStore.removeCookie(forHostKey: hostKey)
+            await clearWebKitCookiesIfEnabled()
         }
         activeRouteIdentity = routeIdentity
     }
@@ -1105,6 +1139,7 @@ actor T3CodeHostEndpoint {
                 runtime: runtime,
                 commandHost: commandHost,
                 expectedRouteIdentity: routeIdentity,
+                expectedEnvironmentID: descriptor.environmentId,
                 forceRePair: false
             )
             let data: Data
@@ -1120,6 +1155,7 @@ actor T3CodeHostEndpoint {
                     runtime: runtime,
                     commandHost: commandHost,
                     expectedRouteIdentity: routeIdentity,
+                    expectedEnvironmentID: descriptor.environmentId,
                     forceRePair: true
                 )
                 data = try await fetchShellSnapshot(
@@ -1234,6 +1270,7 @@ actor T3CodeHostEndpoint {
             runtime: runtime,
             commandHost: commandHost,
             expectedRouteIdentity: routeIdentity,
+            expectedEnvironmentID: descriptor.environmentId,
             forceRePair: forceRePair,
             syncToWebKit: true
         )
@@ -1275,9 +1312,7 @@ actor T3CodeHostEndpoint {
         await releaseTunnel()
         if removePersistedCookie {
             await cookieStore.removeCookie(forHostKey: hostKey)
-            if usesWebKitCookieStore {
-                await Self.clearWebKitCookies(hostKey: hostKey)
-            }
+            await clearWebKitCookiesIfEnabled()
         }
     }
 
@@ -1438,6 +1473,7 @@ actor T3CodeHostEndpoint {
         runtime: T3CodeRuntimeState,
         commandHost: CommandHost,
         expectedRouteIdentity: String,
+        expectedEnvironmentID: String,
         forceRePair: Bool,
         syncToWebKit: Bool = false
     ) async throws -> HTTPCookie {
@@ -1445,6 +1481,7 @@ actor T3CodeHostEndpoint {
         if !forceRePair {
             if let cached = cachedCookie,
                activeRouteIdentity == expectedRouteIdentity,
+               cachedEnvironmentID == expectedEnvironmentID,
                try await isSessionValid(originURL: localOrigin, cookie: cached) {
                 if syncToWebKit {
                     await commitCookieToWebKit(cached)
@@ -1453,7 +1490,8 @@ actor T3CodeHostEndpoint {
             }
             if let persisted = try await loadValidPersistedCookie(
                 originURL: localOrigin,
-                expectedRouteIdentity: expectedRouteIdentity
+                expectedRouteIdentity: expectedRouteIdentity,
+                expectedEnvironmentID: expectedEnvironmentID
             ) {
                 cachedCookie = persisted
                 if syncToWebKit {
@@ -1461,11 +1499,14 @@ actor T3CodeHostEndpoint {
                 }
                 return persisted
             }
+        } else {
+            await clearWebKitCookiesIfEnabled()
         }
 
         try Task.checkCancellation()
+        let authKey = "\(expectedRouteIdentity)|\(expectedEnvironmentID)"
         if let existingTask = inFlightAuthTask,
-           inFlightAuthRouteIdentity == expectedRouteIdentity {
+           inFlightAuthRouteIdentity == authKey {
             let cookie = try await existingTask.value
             if syncToWebKit {
                 await commitCookieToWebKit(cookie)
@@ -1486,14 +1527,15 @@ actor T3CodeHostEndpoint {
             await self.cookieStore.saveCookie(
                 cookie,
                 forHostKey: self.hostKey,
-                routeIdentity: expectedRouteIdentity
+                routeIdentity: expectedRouteIdentity,
+                environmentID: expectedEnvironmentID
             )
             return cookie
         }
         inFlightAuthTask = task
-        inFlightAuthRouteIdentity = expectedRouteIdentity
+        inFlightAuthRouteIdentity = authKey
         defer {
-            if inFlightAuthRouteIdentity == expectedRouteIdentity {
+            if inFlightAuthRouteIdentity == authKey {
                 inFlightAuthTask = nil
                 inFlightAuthRouteIdentity = nil
             }
@@ -1520,65 +1562,26 @@ actor T3CodeHostEndpoint {
 
     private func loadValidPersistedCookie(
         originURL: URL,
-        expectedRouteIdentity: String
+        expectedRouteIdentity: String,
+        expectedEnvironmentID: String
     ) async throws -> HTTPCookie? {
         try Task.checkCancellation()
         if let stored = await cookieStore.loadCookie(
             forHostKey: hostKey,
             originURL: originURL,
-            expectedRouteIdentity: expectedRouteIdentity
+            expectedRouteIdentity: expectedRouteIdentity,
+            expectedEnvironmentID: expectedEnvironmentID
         ),
             try await isSessionValid(originURL: originURL, cookie: stored) {
             return stored
         }
-        guard usesWebKitCookieStore else { return nil }
-        let expectedCookieName = try await fetchExpectedSessionCookieName(originURL: originURL)
-        let storedCookies = await readPersistedCookies()
-        let candidates = storedCookies.filter { cookie in
-            guard cookie.name.hasPrefix("t3_session") else { return false }
-            if let expectedCookieName, cookie.name != expectedCookieName {
-                return false
-            }
-            let domain = cookie.domain.lowercased()
-            return domain == "127.0.0.1"
-                || domain == ".127.0.0.1"
-                || domain == "localhost"
-                || domain == "::1"
-        }
-        for cookie in candidates {
-            if try await isSessionValid(originURL: originURL, cookie: cookie) {
-                await cookieStore.saveCookie(
-                    cookie,
-                    forHostKey: hostKey,
-                    routeIdentity: expectedRouteIdentity
-                )
-                return cookie
-            }
-        }
+        // Reject missing, expired, server-revoked, or ownership-mismatched
+        // cookies without falling back to unowned WebKit cookies. Purge both
+        // stores so a stale alias-keyed browser cookie can never be sent to a
+        // repointed peer during validation or WebView navigation.
+        await cookieStore.removeCookie(forHostKey: hostKey)
+        await clearWebKitCookiesIfEnabled()
         return nil
-    }
-
-    private func fetchExpectedSessionCookieName(originURL: URL) async throws -> String? {
-        try Task.checkCancellation()
-        let url = originURL.appendingPathComponent("api/auth/session")
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 3
-        do {
-            let (data, response) = try await Self.ephemeralURLSession.data(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  http.statusCode == 200,
-                  let decoded = try? JSONDecoder().decode(SessionStatusResponse.self, from: data)
-            else {
-                return nil
-            }
-            return decoded.auth?.sessionCookieName
-        } catch let error as URLError where error.code == .cancelled {
-            throw CancellationError()
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            return nil
-        }
     }
 
     private func isSessionValid(originURL: URL, cookie: HTTPCookie) async throws -> Bool {
@@ -1716,8 +1719,11 @@ actor T3CodeHostEndpoint {
         }
     }
 
-    private func readPersistedCookies() async -> [HTTPCookie] {
-        await Self.readPersistedCookies(hostKey: hostKey)
+    private func clearWebKitCookiesIfEnabled() async {
+        lastCommittedWebKitCookieKey = nil
+        guard usesWebKitCookieStore else { return }
+        let provider = websiteDataStoreProvider
+        await Self.clearWebKitCookies(storeProvider: provider)
     }
 
     /// Awaits WebKit's completion handler so the cookie is committed before
@@ -1732,33 +1738,28 @@ actor T3CodeHostEndpoint {
         if !force, lastCommittedWebKitCookieKey == key {
             return
         }
-        await Self.commitCookieToWebKit(cookie, hostKey: hostKey)
+        let provider = websiteDataStoreProvider
+        await Self.commitCookieToWebKit(cookie, storeProvider: provider)
         lastCommittedWebKitCookieKey = key
     }
 
     @MainActor
-    private static func clearWebKitCookies(hostKey: String) async {
-        let store = T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+    private static func clearWebKitCookies(
+        storeProvider: WebsiteDataStoreProvider
+    ) async {
+        let store = storeProvider()
         let cookies = await store.httpCookieStore.allCookies()
-        for cookie in cookies where cookie.name.hasPrefix("t3_session") {
+        for cookie in cookies {
             await store.httpCookieStore.deleteCookie(cookie)
         }
     }
 
     @MainActor
-    private static func readPersistedCookies(
-        hostKey: String
-    ) async -> [HTTPCookie] {
-        let store = T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
-        return await store.httpCookieStore.allCookies()
-    }
-
-    @MainActor
     private static func commitCookieToWebKit(
         _ cookie: HTTPCookie,
-        hostKey: String
+        storeProvider: WebsiteDataStoreProvider
     ) async {
-        let store = T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+        let store = storeProvider()
         await store.httpCookieStore.setCookie(cookie)
     }
 

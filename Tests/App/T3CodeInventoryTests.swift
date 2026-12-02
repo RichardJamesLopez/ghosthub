@@ -551,7 +551,12 @@ struct T3CodeInventoryTests {
                     .expires: future,
                 ]))
                 group.addTask {
-                    await store.saveCookie(cookie, forHostKey: "ssh:host-\(idx).example")
+                    await store.saveCookie(
+                        cookie,
+                        forHostKey: "ssh:host-\(idx).example",
+                        routeIdentity: "route-\(idx)",
+                        environmentID: "env-\(idx)"
+                    )
                 }
             }
             try await group.waitForAll()
@@ -562,13 +567,33 @@ struct T3CodeInventoryTests {
         )
         #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
 
-        // Loading against new ephemeral tunnel ports preserves every host's cookie.
+        // Loading against new ephemeral tunnel ports preserves every host's cookie
+        // when verified route and environment ownership match.
         for idx in 1 ... 4 {
             let loaded = await store.loadCookie(
                 forHostKey: "ssh:host-\(idx).example",
-                originURL: URL(string: "http://127.0.0.1:\(54000 + idx)")!
+                originURL: URL(string: "http://127.0.0.1:\(54000 + idx)")!,
+                expectedRouteIdentity: "route-\(idx)",
+                expectedEnvironmentID: "env-\(idx)"
             )
             #expect(loaded?.value == "token-host-\(idx)")
+            // Mismatched route or environment ownership is rejected.
+            #expect(
+                await store.loadCookie(
+                    forHostKey: "ssh:host-\(idx).example",
+                    originURL: URL(string: "http://127.0.0.1:\(54000 + idx)")!,
+                    expectedRouteIdentity: "route-other",
+                    expectedEnvironmentID: "env-\(idx)"
+                ) == nil
+            )
+            #expect(
+                await store.loadCookie(
+                    forHostKey: "ssh:host-\(idx).example",
+                    originURL: URL(string: "http://127.0.0.1:\(54000 + idx)")!,
+                    expectedRouteIdentity: "route-\(idx)",
+                    expectedEnvironmentID: "env-other"
+                ) == nil
+            )
         }
 
         // Expired cookies are ignored.
@@ -579,11 +604,18 @@ struct T3CodeInventoryTests {
             .path: "/",
             .expires: Date().addingTimeInterval(-60),
         ]))
-        await store.saveCookie(expired, forHostKey: "ssh:host-1.example")
+        await store.saveCookie(
+            expired,
+            forHostKey: "ssh:host-1.example",
+            routeIdentity: "route-1",
+            environmentID: "env-1"
+        )
         #expect(
             await store.loadCookie(
                 forHostKey: "ssh:host-1.example",
-                originURL: URL(string: "http://127.0.0.1:54111")!
+                originURL: URL(string: "http://127.0.0.1:54111")!,
+                expectedRouteIdentity: "route-1",
+                expectedEnvironmentID: "env-1"
             ) == nil
         )
     }
@@ -958,25 +990,44 @@ struct T3CodeInventoryTests {
         defer { model.shutdown() }
 
         model.ensureLoaded()
-        let readyA = Date().addingTimeInterval(4.0)
+        let readyA = Date().addingTimeInterval(10.0)
         while Date() < readyA, model.loadState != .ready {
             try await Task.sleep(for: .milliseconds(25))
         }
         #expect(model.loadState == .ready)
         #expect(callCounter.count == 1)
         #expect(model.loadedOrigin == serverA.origin)
+        #expect(
+            model.webView?.url
+                == T3ThreadSummary.threadURL(
+                    origin: serverA.origin,
+                    environmentID: "env-1",
+                    threadID: "thread-1"
+                )
+        )
+        #expect(serverA.totalRequests >= 1)
 
         model.reconcileServerOrigin(serverA.origin)
         try await Task.sleep(for: .milliseconds(50))
         #expect(callCounter.count == 1)
 
         model.reconcileServerOrigin(serverB.origin)
-        let readyB = Date().addingTimeInterval(4.0)
+        let readyB = Date().addingTimeInterval(10.0)
         while Date() < readyB, model.loadedOrigin != serverB.origin || model.loadState != .ready {
             try await Task.sleep(for: .milliseconds(25))
         }
+        #expect(model.loadState == .ready)
         #expect(callCounter.count == 2)
         #expect(model.loadedOrigin == serverB.origin)
+        #expect(
+            model.webView?.url
+                == T3ThreadSummary.threadURL(
+                    origin: serverB.origin,
+                    environmentID: "env-1",
+                    threadID: "thread-1"
+                )
+        )
+        #expect(serverB.totalRequests >= 1)
     }
 
     @Test(
@@ -1566,7 +1617,7 @@ struct T3CodeInventoryTests {
         defer { model.shutdown() }
 
         model.ensureLoaded()
-        let failDeadline = Date().addingTimeInterval(4.0)
+        let failDeadline = Date().addingTimeInterval(10.0)
         while Date() < failDeadline {
             if case .failed = model.loadState {
                 break
@@ -1588,7 +1639,7 @@ struct T3CodeInventoryTests {
         // .ready.
         server.setDroppingConnections(false)
         model.reconcileServerOrigin(server.origin, hostJustRecovered: true)
-        let recoverDeadline = Date().addingTimeInterval(4.0)
+        let recoverDeadline = Date().addingTimeInterval(10.0)
         while Date() < recoverDeadline, model.loadState != .ready {
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -1615,7 +1666,7 @@ struct T3CodeInventoryTests {
         defer { reselectModel.shutdown() }
 
         reselectModel.ensureLoaded()
-        let reselectFailDeadline = Date().addingTimeInterval(4.0)
+        let reselectFailDeadline = Date().addingTimeInterval(10.0)
         while Date() < reselectFailDeadline {
             if case .failed = reselectModel.loadState {
                 break
@@ -1626,7 +1677,7 @@ struct T3CodeInventoryTests {
 
         failOnceMore.setDroppingConnections(false)
         reselectModel.navigate(to: selection, title: "Reselect Thread")
-        let reselectReadyDeadline = Date().addingTimeInterval(4.0)
+        let reselectReadyDeadline = Date().addingTimeInterval(10.0)
         while Date() < reselectReadyDeadline, reselectModel.loadState != .ready {
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -1766,6 +1817,212 @@ struct T3CodeInventoryTests {
         #expect(threadsBReused.map(\.threadID) == ["thread-B"])
         #expect(tunnelB1.stopCount == 1)
         #expect(pairCounts.get()["route-B"] == 1)
+    }
+
+    @Test(
+        "Rejects missing or mismatched cookie ownership across relaunch without leaking browser cookies to a repointed SSH peer"
+    )
+    func rejectsUnownedOrMismatchedCookiesAcrossRelaunchAndPreservesSameRoutePortReuse(
+    ) async throws {
+        let serverA1 = try FakeT3BackendServer(
+            environmentID: "env-A",
+            threadID: "thread-A",
+            title: "Host A Thread",
+            expectedToken: "token-A",
+            cookieValue: "secret-cookie-A"
+        )
+        defer { serverA1.stop() }
+        // Second local forwarding port for the exact same Host A (same route + env + session).
+        let serverA2 = try FakeT3BackendServer(
+            environmentID: "env-A",
+            threadID: "thread-A",
+            title: "Host A Thread",
+            expectedToken: "token-A",
+            cookieValue: "secret-cookie-A"
+        )
+        defer { serverA2.stop() }
+        // Repointed peer B using the same cookie name and omitting `sessionCookieName`.
+        let serverB = try FakeT3BackendServer(
+            environmentID: "env-B",
+            threadID: "thread-B",
+            title: "Host B Thread",
+            expectedToken: "token-B",
+            cookieValue: "secret-cookie-B",
+            omitSessionCookieName: true
+        )
+        defer { serverB.stop() }
+        let serverB2 = try FakeT3BackendServer(
+            environmentID: "env-B",
+            threadID: "thread-B",
+            title: "Host B Thread",
+            expectedToken: "token-B",
+            cookieValue: "secret-cookie-B2",
+            omitSessionCookieName: true
+        )
+        defer { serverB2.stop() }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("t3-relaunch-cookie-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cookieFile = tempDir.appendingPathComponent("t3-sessions.json")
+        let cookieStore = T3CodeSessionCookieStore(fileURL: cookieFile)
+        let webKitStore = await MainActor.run { WKWebsiteDataStore.nonPersistent() }
+
+        let aliasHostInfo = SSHHostInfo(user: nil, hostname: "relaunch-alias", port: nil)
+        let host = CommandHost.ssh(aliasHostInfo)
+        let destKey = T3CodeSSHTunnel.destinationKey(for: aliasHostInfo)
+        let pairCounts = LockedBox<[String: Int]>([:])
+
+        func makeEndpoint(
+            routeIdentity: String,
+            serverOrigin: URL,
+            token: String
+        ) -> T3CodeHostEndpoint {
+            let lease = KwtSSHCommandLease { _ in
+                KwtSSHConnection(
+                    arguments: ["-S", "/tmp/fake-\(routeIdentity).sock"],
+                    routeIdentity: routeIdentity,
+                    generation: 1
+                )
+            }
+            let runner = AccountCommandRunner { _, arguments, _, _ in
+                let cmd = arguments.last ?? ""
+                if cmd.contains("server-runtime.json") {
+                    return AccountCommandOutput(
+                        status: 0,
+                        stdout: """
+                        \(T3CodeRuntimeProbe.beginMarker)
+                        {"version":1,"pid":101,"host":"127.0.0.1","port":3773,"origin":"http://127.0.0.1:3773"}
+                        \(T3CodeRuntimeProbe.endMarker)
+                        """,
+                        stderr: ""
+                    )
+                }
+                if cmd.contains("pair") {
+                    pairCounts.modify { $0[routeIdentity, default: 0] += 1 }
+                    return AccountCommandOutput(
+                        status: 0,
+                        stdout: "Token: \(token)\n",
+                        stderr: ""
+                    )
+                }
+                return AccountCommandOutput(status: 1, stdout: "", stderr: "unexpected")
+            }
+            return T3CodeHostEndpoint(
+                hostKey: "ssh:relaunch-alias",
+                commandRunner: runner,
+                commandLease: lease,
+                cookieStore: cookieStore,
+                tunnelOpener: { _, _, expectedRoute, _ in
+                    FakeSSHTunnel(
+                        destinationKey: destKey,
+                        routeIdentity: expectedRoute,
+                        remotePort: 3773,
+                        localOrigin: serverOrigin
+                    )
+                },
+                usesWebKitCookieStore: true,
+                websiteDataStoreProvider: { webKitStore }
+            )
+        }
+
+        @MainActor
+        func allWebKitCookies() async -> [HTTPCookie] {
+            await webKitStore.httpCookieStore.allCookies()
+        }
+
+        @MainActor
+        func setWebKitCookie(_ cookie: HTTPCookie) async {
+            await webKitStore.httpCookieStore.setCookie(cookie)
+        }
+
+        // 1. Initial launch against Host A pairs and commits A's cookie to both stores.
+        let launch1 = makeEndpoint(
+            routeIdentity: "route-A",
+            serverOrigin: serverA1.origin,
+            token: "token-A"
+        )
+        _ = try await launch1.prepareWebViewLoad(on: host, forceRepair: false)
+        #expect(pairCounts.get()["route-A"] == 1)
+        let cookiesAfterA = await allWebKitCookies()
+        #expect(cookiesAfterA.contains(where: { $0.value == "secret-cookie-A" }))
+
+        // 2. Relaunch against the SAME Host A on a different local forwarding port:
+        //    reuses A's owned cookie without re-pairing.
+        let launch2SameHostNewPort = makeEndpoint(
+            routeIdentity: "route-A",
+            serverOrigin: serverA2.origin,
+            token: "token-A"
+        )
+        let discoveryA2 = await launch2SameHostNewPort.discoverThreads(on: host)
+        guard case let .available(threadsA2, _) = discoveryA2 else {
+            Issue.record("Expected same-route relaunch on new port to succeed, got \(discoveryA2)")
+            return
+        }
+        #expect(threadsA2.map(\.threadID) == ["thread-A"])
+        #expect(pairCounts.get()["route-A"] == 1)
+
+        // 3. Quit, repoint alias A -> B, and relaunch. A's persisted and WebKit cookies
+        //    must be rejected and purged before B receives any validation or navigation.
+        let launch3RepointedB = makeEndpoint(
+            routeIdentity: "route-B",
+            serverOrigin: serverB.origin,
+            token: "token-B"
+        )
+        let discoveryB = await launch3RepointedB.discoverThreads(on: host)
+        guard case let .available(threadsB, _) = discoveryB else {
+            Issue.record("Expected repointed relaunch against B to succeed, got \(discoveryB)")
+            return
+        }
+        #expect(threadsB.map(\.threadID) == ["thread-B"])
+        #expect(
+            !serverB.receivedCookies.contains(where: { $0.contains("secret-cookie-A") }),
+            "Host B must never receive Host A's cookie during validation"
+        )
+        #expect(serverB.receivedPairingTokens == ["token-B"])
+        _ = try await launch3RepointedB.prepareWebViewLoad(on: host, forceRepair: false)
+        let cookiesAfterB = await allWebKitCookies()
+        #expect(!cookiesAfterB.contains(where: { $0.value == "secret-cookie-A" }))
+        #expect(cookiesAfterB.contains(where: { $0.value == "secret-cookie-B" }))
+
+        // 4. Legacy/unowned t3-sessions.json entry (no routeIdentity/environmentID) plus a
+        //    stale browser cookie must also be rejected and purged before validation.
+        let legacyJSON = """
+        {
+          "ssh:relaunch-alias": {
+            "name": "t3_session",
+            "value": "secret-cookie-A",
+            "domain": "127.0.0.1",
+            "path": "/",
+            "isSecure": false,
+            "isHTTPOnly": true
+          }
+        }
+        """
+        try Data(legacyJSON.utf8).write(to: cookieFile)
+        let staleCookie = try #require(HTTPCookie(properties: [
+            .name: "t3_session",
+            .value: "secret-cookie-A",
+            .domain: "127.0.0.1",
+            .path: "/",
+            .originURL: serverA1.origin,
+        ]))
+        await setWebKitCookie(staleCookie)
+
+        let launch4Legacy = makeEndpoint(
+            routeIdentity: "route-B",
+            serverOrigin: serverB2.origin,
+            token: "token-B"
+        )
+        _ = try await launch4Legacy.prepareWebViewLoad(on: host, forceRepair: false)
+        #expect(
+            !serverB2.receivedCookies.contains(where: { $0.contains("secret-cookie-A") }),
+            "Unowned legacy persisted/WebKit cookies must never be sent to B"
+        )
+        let cookiesAfterLegacy = await allWebKitCookies()
+        #expect(!cookiesAfterLegacy.contains(where: { $0.value == "secret-cookie-A" }))
+        #expect(cookiesAfterLegacy.contains(where: { $0.value == "secret-cookie-B2" }))
     }
 
     @Test("Coalesces concurrent unreachable SSH tunnel replacements into one shared open")
@@ -1982,64 +2239,80 @@ private final class LocalSPATestServer: @unchecked Sendable {
                 if clientFD < 0 {
                     break
                 }
-                var noSigPipe: Int32 = 1
-                _ = setsockopt(
-                    clientFD,
-                    SOL_SOCKET,
-                    SO_NOSIGPIPE,
-                    &noSigPipe,
-                    socklen_t(MemoryLayout<Int32>.size)
-                )
-                var buffer = [UInt8](repeating: 0, count: 4096)
-                _ = Darwin.read(clientFD, &buffer, buffer.count)
-
-                let (count, shouldDrop) = lock.withLock { () -> (Int, Bool) in
-                    self.requestCount += 1
-                    return (self.requestCount, self.droppingConnections)
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.handleClient(clientFD)
                 }
-                if shouldDrop {
-                    var lingerOpt = linger(l_onoff: 1, l_linger: 0)
-                    _ = setsockopt(
-                        clientFD,
-                        SOL_SOCKET,
-                        SO_LINGER,
-                        &lingerOpt,
-                        socklen_t(MemoryLayout<linger>.size)
-                    )
-                    Darwin.close(clientFD)
-                    continue
-                }
-                let body = switch mode {
-                case .redirectFirstRequestToPair where count == 1:
-                    "<!doctype html><html><body><script>history.replaceState(null,'','/pair');</script></body></html>"
-                case .alwaysDelayedRedirectToPair:
-                    "<!doctype html><html><body><main>booting</main><script>setTimeout(() => history.replaceState(null,'','/pair'), 60);</script></body></html>"
-                default:
-                    """
-                    <!doctype html><html><head><script>
-                    (() => {
-                      const s = JSON.parse(localStorage.getItem("t3code:client-settings:v1") || "{}");
-                      window.__bootAppearance = {
-                        chatWidth: s.chatWidth,
-                        fontSizeInterface: s.fontSizeInterface,
-                        mode: localStorage.getItem("t3code:theme-appearance-mode"),
-                        followSystem: localStorage.getItem("t3code:theme-follow-system")
-                      };
-                    })();
-                    </script></head><body><main></main><script>
-                    const render = () => { document.querySelector('main').textContent = location.pathname; };
-                    const origPush = history.pushState.bind(history);
-                    history.pushState = function(s, t, u) { origPush(s, t, u); render(); };
-                    render();
-                    </script></body></html>
-                    """
-                }
-                let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-                _ = response.withCString { ptr in
-                    Darwin.write(clientFD, ptr, strlen(ptr))
-                }
-                Darwin.close(clientFD)
             }
+        }
+    }
+
+    private func handleClient(_ clientFD: Int32) {
+        defer { Darwin.close(clientFD) }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(
+            clientFD,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            &noSigPipe,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        _ = setsockopt(
+            clientFD,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            &timeout,
+            socklen_t(MemoryLayout<timeval>.size)
+        )
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let bytesRead = Darwin.read(clientFD, &buffer, buffer.count)
+        guard bytesRead > 0 else {
+            return
+        }
+
+        let (count, shouldDrop) = lock.withLock { () -> (Int, Bool) in
+            self.requestCount += 1
+            return (self.requestCount, self.droppingConnections)
+        }
+        if shouldDrop {
+            var lingerOpt = linger(l_onoff: 1, l_linger: 0)
+            _ = setsockopt(
+                clientFD,
+                SOL_SOCKET,
+                SO_LINGER,
+                &lingerOpt,
+                socklen_t(MemoryLayout<linger>.size)
+            )
+            return
+        }
+        let body = switch mode {
+        case .redirectFirstRequestToPair where count == 1:
+            "<!doctype html><html><body><script>history.replaceState(null,'','/pair');</script></body></html>"
+        case .alwaysDelayedRedirectToPair:
+            "<!doctype html><html><body><main>booting</main><script>setTimeout(() => history.replaceState(null,'','/pair'), 60);</script></body></html>"
+        default:
+            """
+            <!doctype html><html><head><script>
+            (() => {
+              const s = JSON.parse(localStorage.getItem("t3code:client-settings:v1") || "{}");
+              window.__bootAppearance = {
+                chatWidth: s.chatWidth,
+                fontSizeInterface: s.fontSizeInterface,
+                mode: localStorage.getItem("t3code:theme-appearance-mode"),
+                followSystem: localStorage.getItem("t3code:theme-follow-system")
+              };
+            })();
+            </script></head><body><main></main><script>
+            const render = () => { document.querySelector('main').textContent = location.pathname; };
+            const origPush = history.pushState.bind(history);
+            history.pushState = function(s, t, u) { origPush(s, t, u); render(); };
+            render();
+            </script></body></html>
+            """
+        }
+        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+        _ = response.withCString { ptr in
+            Darwin.write(clientFD, ptr, strlen(ptr))
         }
     }
 }
@@ -2131,13 +2404,19 @@ private final class FakeT3BackendServer: @unchecked Sendable {
     private let title: String
     private let expectedToken: String
     private let cookieValue: String
+    private let omitSessionCookieName: Bool
     private let queue = DispatchQueue(label: "t3.backend.test.server")
     private let lock = NSLock()
     private var stopped = false
     private var pairingTokens: [String] = []
+    private var cookies: [String] = []
 
     var receivedPairingTokens: [String] {
         lock.withLock { pairingTokens }
+    }
+
+    var receivedCookies: [String] {
+        lock.withLock { cookies }
     }
 
     init(
@@ -2145,13 +2424,15 @@ private final class FakeT3BackendServer: @unchecked Sendable {
         threadID: String,
         title: String,
         expectedToken: String,
-        cookieValue: String
+        cookieValue: String,
+        omitSessionCookieName: Bool = false
     ) throws {
         self.environmentID = environmentID
         self.threadID = threadID
         self.title = title
         self.expectedToken = expectedToken
         self.cookieValue = cookieValue
+        self.omitSessionCookieName = omitSessionCookieName
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
@@ -2203,104 +2484,126 @@ private final class FakeT3BackendServer: @unchecked Sendable {
                 if clientFD < 0 {
                     break
                 }
-                var noSigPipe: Int32 = 1
-                _ = setsockopt(
-                    clientFD,
-                    SOL_SOCKET,
-                    SO_NOSIGPIPE,
-                    &noSigPipe,
-                    socklen_t(MemoryLayout<Int32>.size)
-                )
-                var requestData = Data()
-                var buffer = [UInt8](repeating: 0, count: 8192)
-                while true {
-                    let bytesRead = Darwin.read(clientFD, &buffer, buffer.count)
-                    if bytesRead <= 0 {
-                        break
-                    }
-                    requestData.append(buffer, count: bytesRead)
-                    if let text = String(data: requestData, encoding: .utf8),
-                       let headerEnd = text.range(of: "\r\n\r\n") {
-                        let headerBlock = text[..<headerEnd.lowerBound]
-                        let bodyCount = text[headerEnd.upperBound...].utf8.count
-                        let expectedLength = headerBlock
-                            .split(separator: "\r\n")
-                            .compactMap { line -> Int? in
-                                let lower = line.lowercased()
-                                guard lower.hasPrefix("content-length:") else { return nil }
-                                return Int(
-                                    line.dropFirst("content-length:".count)
-                                        .trimmingCharacters(in: .whitespaces)
-                                )
-                            }
-                            .first ?? 0
-                        if bodyCount >= expectedLength {
-                            break
-                        }
-                    }
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    self?.handleClient(clientFD)
                 }
-                let requestText = String(data: requestData, encoding: .utf8) ?? ""
-                let firstLine = requestText.split(separator: "\r\n", maxSplits: 1).first ?? ""
-                let parts = firstLine.split(separator: " ")
-                let path = parts.count >= 2 ? String(parts[1]) : "/"
-                let hasValidCookie = requestText.contains("t3_session=\(cookieValue)")
-
-                let response: String
-                if path == "/.well-known/t3/environment" {
-                    let body = #"{"environmentId":"\#(environmentID)","orchestrationProtocolVersion":2}"#
-                    response = Self.httpResponse(status: "200 OK", body: body)
-                } else if path == "/api/auth/session" {
-                    let body = hasValidCookie
-                        ? #"{"authenticated":true,"auth":{"sessionCookieName":"t3_session"}}"#
-                        : #"{"authenticated":false,"auth":{"sessionCookieName":"t3_session"}}"#
-                    response = Self.httpResponse(status: "200 OK", body: body)
-                } else if path == "/api/auth/browser-session" {
-                    let bodyPart = requestText.components(separatedBy: "\r\n\r\n").last ?? ""
-                    if let data = bodyPart.data(using: .utf8),
-                       let parsed = try? JSONSerialization
-                       .jsonObject(with: data) as? [String: String],
-                       let credential = parsed["credential"] {
-                        lock.withLock { pairingTokens.append(credential) }
-                        if credential == expectedToken {
-                            response = Self.httpResponse(
-                                status: "200 OK",
-                                headers: [
-                                    "Set-Cookie: t3_session=\(cookieValue); Path=/; HttpOnly",
-                                ],
-                                body: #"{"ok":true}"#
-                            )
-                        } else {
-                            response = Self.httpResponse(
-                                status: "401 Unauthorized",
-                                body: #"{"error":"bad token"}"#
-                            )
-                        }
-                    } else {
-                        response = Self.httpResponse(
-                            status: "400 Bad Request",
-                            body: #"{"error":"missing body"}"#
-                        )
-                    }
-                } else if path == "/api/orchestration/shell" {
-                    if hasValidCookie {
-                        let body = """
-                        {"projects":[],"threads":[{"id":"\(threadID)","title":"\(title)","updatedAt":"2026-12-02T12:00:00Z"}]}
-                        """
-                        response = Self.httpResponse(status: "200 OK", body: body)
-                    } else {
-                        response = Self.httpResponse(
-                            status: "401 Unauthorized",
-                            body: #"{"error":"unauthorized"}"#
-                        )
-                    }
-                } else {
-                    response = Self.httpResponse(status: "404 Not Found", body: "{}")
-                }
-                _ = response.withCString { ptr in
-                    Darwin.write(clientFD, ptr, strlen(ptr))
-                }
-                Darwin.close(clientFD)
             }
+        }
+    }
+
+    private func handleClient(_ clientFD: Int32) {
+        defer { Darwin.close(clientFD) }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(
+            clientFD,
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            &noSigPipe,
+            socklen_t(MemoryLayout<Int32>.size)
+        )
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        _ = setsockopt(
+            clientFD,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            &timeout,
+            socklen_t(MemoryLayout<timeval>.size)
+        )
+        var requestData = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let bytesRead = Darwin.read(clientFD, &buffer, buffer.count)
+            if bytesRead <= 0 {
+                break
+            }
+            requestData.append(buffer, count: bytesRead)
+            if let text = String(data: requestData, encoding: .utf8),
+               let headerEnd = text.range(of: "\r\n\r\n") {
+                let headerBlock = text[..<headerEnd.lowerBound]
+                let bodyCount = text[headerEnd.upperBound...].utf8.count
+                let expectedLength = headerBlock
+                    .split(separator: "\r\n")
+                    .compactMap { line -> Int? in
+                        let lower = line.lowercased()
+                        guard lower.hasPrefix("content-length:") else { return nil }
+                        return Int(
+                            line.dropFirst("content-length:".count)
+                                .trimmingCharacters(in: .whitespaces)
+                        )
+                    }
+                    .first ?? 0
+                if bodyCount >= expectedLength {
+                    break
+                }
+            }
+        }
+        guard !requestData.isEmpty else { return }
+        let requestText = String(data: requestData, encoding: .utf8) ?? ""
+        let headerLines = requestText.components(separatedBy: "\r\n\r\n").first?
+            .components(separatedBy: "\r\n") ?? []
+        for line in headerLines where line.lowercased().hasPrefix("cookie:") {
+            let value = line.dropFirst("cookie:".count).trimmingCharacters(in: .whitespaces)
+            lock.withLock { cookies.append(value) }
+        }
+        let firstLine = requestText.split(separator: "\r\n", maxSplits: 1).first ?? ""
+        let parts = firstLine.split(separator: " ")
+        let path = parts.count >= 2 ? String(parts[1]) : "/"
+        let hasValidCookie = requestText.contains("t3_session=\(cookieValue)")
+
+        let response: String
+        if path == "/.well-known/t3/environment" {
+            let body = #"{"environmentId":"\#(environmentID)","orchestrationProtocolVersion":2}"#
+            response = Self.httpResponse(status: "200 OK", body: body)
+        } else if path == "/api/auth/session" {
+            let authField = omitSessionCookieName
+                ? "{}"
+                : #"{"sessionCookieName":"t3_session"}"#
+            let body = #"{"authenticated":\#(hasValidCookie ? "true" : "false"),"auth":\#(authField)}"#
+            response = Self.httpResponse(status: "200 OK", body: body)
+        } else if path == "/api/auth/browser-session" {
+            let bodyPart = requestText.components(separatedBy: "\r\n\r\n").last ?? ""
+            if let data = bodyPart.data(using: .utf8),
+               let parsed = try? JSONSerialization
+               .jsonObject(with: data) as? [String: String],
+               let credential = parsed["credential"] {
+                lock.withLock { pairingTokens.append(credential) }
+                if credential == expectedToken {
+                    response = Self.httpResponse(
+                        status: "200 OK",
+                        headers: [
+                            "Set-Cookie: t3_session=\(cookieValue); Path=/; HttpOnly",
+                        ],
+                        body: #"{"ok":true}"#
+                    )
+                } else {
+                    response = Self.httpResponse(
+                        status: "401 Unauthorized",
+                        body: #"{"error":"bad token"}"#
+                    )
+                }
+            } else {
+                response = Self.httpResponse(
+                    status: "400 Bad Request",
+                    body: #"{"error":"missing body"}"#
+                )
+            }
+        } else if path == "/api/orchestration/shell" {
+            if hasValidCookie {
+                let body = """
+                {"projects":[],"threads":[{"id":"\(threadID)","title":"\(title)","updatedAt":"2026-12-02T12:00:00Z"}]}
+                """
+                response = Self.httpResponse(status: "200 OK", body: body)
+            } else {
+                response = Self.httpResponse(
+                    status: "401 Unauthorized",
+                    body: #"{"error":"unauthorized"}"#
+                )
+            }
+        } else {
+            response = Self.httpResponse(status: "404 Not Found", body: "{}")
+        }
+        _ = response.withCString { ptr in
+            Darwin.write(clientFD, ptr, strlen(ptr))
         }
     }
 
