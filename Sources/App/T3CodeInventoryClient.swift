@@ -733,8 +733,7 @@ actor T3CodeSessionCookieStore {
     }
 
     static func defaultFileURL() -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".ghosthub", isDirectory: true)
+        StateHome.resolved()
             .appendingPathComponent("t3-sessions.json")
     }
 
