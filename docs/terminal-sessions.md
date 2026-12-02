@@ -237,7 +237,7 @@ independent T3 Code backend (one `T3CodeHostEndpoint` per durable `hostKey`).
 - **Identity:** `(hostKey, environmentID, threadID)`. Display titles and
   ephemeral tunnel ports are never identity.
 - **Discovery and SSH forwarding:** Probes
-  `${T3_HOME:-$HOME/.t3}/userdata/server-runtime.json` on the local Mac or over
+  `${T3CODE_HOME:-$HOME/.t3}/userdata/server-runtime.json` on the local Mac or over
   the host's existing kwt SSH lease, verifying that the recorded PID is alive.
   For SSH hosts, `T3CodeSSHTunnel` borrows a kwt ControlMaster socket and binds
   an ephemeral loopback forward with

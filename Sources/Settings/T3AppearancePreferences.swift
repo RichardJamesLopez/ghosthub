@@ -332,9 +332,15 @@ public enum T3DesktopClientSettingsReader {
     }
 
     private static func integerValue(_ raw: Any?) -> Int? {
-        if let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
-            return Int(number.doubleValue.rounded())
+        guard let number = raw as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID()
+        else {
+            return nil
         }
-        return nil
+        let value = number.doubleValue
+        guard value.isFinite, value >= -1_000_000, value <= 1_000_000 else {
+            return nil
+        }
+        return Int(value.rounded())
     }
 }

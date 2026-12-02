@@ -324,6 +324,35 @@ struct T3CodeInventoryTests {
             )
         }
 
+        // Subframes on a DIFFERENT loopback port must be blocked so another local
+        // listener cannot receive the host's T3 session cookie, while same-origin
+        // loopback and non-loopback https subframes remain allowed.
+        let otherLoopback = URL(string: "http://127.0.0.1:9999/frame")!
+        #expect(
+            T3ThreadNavigationPolicy.navigationDecision(
+                targetURL: otherLoopback,
+                serverOrigin: origin,
+                isMainFrame: false,
+                isLinkActivated: false
+            ) == .cancel
+        )
+        #expect(
+            T3ThreadNavigationPolicy.navigationDecision(
+                targetURL: URL(string: "http://127.0.0.1:41234/preview")!,
+                serverOrigin: origin,
+                isMainFrame: false,
+                isLinkActivated: false
+            ) == .allow
+        )
+        #expect(
+            T3ThreadNavigationPolicy.navigationDecision(
+                targetURL: externalHTTPS,
+                serverOrigin: origin,
+                isMainFrame: false,
+                isLinkActivated: false
+            ) == .allow
+        )
+
         // User-gesture popups (such as T3's window.open PR links) allow http(s)
         // and block non-web schemes.
         #expect(
@@ -364,6 +393,7 @@ struct T3CodeInventoryTests {
         )
         #expect(
             forward == [
+                "-F", "/dev/null",
                 "-S", "/tmp/kwt-master.sock",
                 "-O", "forward",
                 "-p", "2222",
@@ -380,6 +410,7 @@ struct T3CodeInventoryTests {
         )
         #expect(
             cancel == [
+                "-F", "/dev/null",
                 "-S", "/tmp/kwt-master.sock",
                 "-O", "cancel",
                 "-p", "2222",
@@ -405,6 +436,7 @@ struct T3CodeInventoryTests {
             selection: selection,
             hostKey: "ssh:host-a.example",
             title: "Test thread",
+            websiteDataStoreProvider: { .nonPersistent() },
             prepareEndpoint: { _ in
                 let call = counter.next()
                 try await Task.sleep(for: .milliseconds(80))
@@ -453,6 +485,7 @@ struct T3CodeInventoryTests {
             selection: selection,
             hostKey: "spa-test-\(UUID().uuidString)",
             title: "SPA test",
+            websiteDataStoreProvider: { .nonPersistent() },
             prepareEndpoint: { forceRepair in
                 repairFlags.record(forceRepair)
                 return T3PreparedWebViewEndpoint(
@@ -905,7 +938,8 @@ struct T3CodeInventoryTests {
         let model = T3ThreadWebViewModel(
             selection: selection,
             hostKey: "remote-reconnect",
-            title: "Reconnect Thread"
+            title: "Reconnect Thread",
+            websiteDataStoreProvider: { .nonPersistent() }
         ) { _ in
             let attempt = callCounter.next()
             let port = attempt == 1 ? 45001 : 45002
@@ -957,7 +991,8 @@ struct T3CodeInventoryTests {
         let model = T3ThreadWebViewModel(
             selection: threadA,
             hostKey: "spa-nav-\(UUID().uuidString)",
-            title: "Thread A"
+            title: "Thread A",
+            websiteDataStoreProvider: { .nonPersistent() }
         ) { _ in
             _ = prepareCounter.next()
             return T3PreparedWebViewEndpoint(
@@ -987,6 +1022,10 @@ struct T3CodeInventoryTests {
         #expect(model.selection == threadB)
         #expect(model.title == "Thread B")
         #expect(model.webView?.url?.path == "/env-1/thread-b")
+        let renderedPath = try await model.webView?.evaluateJavaScript(
+            "document.querySelector('main')?.textContent"
+        ) as? String
+        #expect(renderedPath == "/env-1/thread-b")
         #expect(prepareCounter.count == 1)
         #expect(server.totalRequests == 1)
     }
@@ -1012,7 +1051,8 @@ struct T3CodeInventoryTests {
             selection: selection,
             hostKey: "appearance-test-\(UUID().uuidString)",
             title: "Appearance Thread",
-            appearancePayloadProvider: { initialPayload }
+            appearancePayloadProvider: { initialPayload },
+            websiteDataStoreProvider: { .nonPersistent() }
         ) { _ in
             T3PreparedWebViewEndpoint(
                 origin: server.origin,
@@ -1188,6 +1228,146 @@ struct T3CodeInventoryTests {
         #expect(webView.performKeyEquivalent(with: cmdB) == false)
         #expect(webView.performKeyEquivalent(with: cmdN) == false)
     }
+
+    @Test("Keeps local Mac key disjoint from an SSH host alias literally named local")
+    func keepsLocalAndSSHAliasNamedLocalDisjoint() {
+        let localHost = HostSummary(
+            id: UUID(),
+            configKey: "local",
+            name: "Mac",
+            kind: .selfHost,
+            platform: .macOS
+        )
+        let sshHostNamedLocal = HostSummary(
+            id: UUID(),
+            configKey: "local",
+            name: "local",
+            kind: .remote,
+            platform: .linux,
+            sshDestination: "local"
+        )
+        #expect(T3CodeHostKey.key(for: localHost) == "local")
+        #expect(T3CodeHostKey.key(for: sshHostNamedLocal) == "ssh:local")
+        #expect(
+            T3CodeHostDataStoreIdentifier.uuid(forHostKey: T3CodeHostKey.key(for: localHost))
+                != T3CodeHostDataStoreIdentifier.uuid(
+                    forHostKey: T3CodeHostKey.key(for: sshHostNamedLocal)
+                )
+        )
+    }
+
+    @Test("Stops automatic pairing repair after one retry when delayed /pair redirect repeats")
+    @MainActor
+    func capsDelayedPostFinishPairRedirectLoop() async throws {
+        let server = try LocalSPATestServer(mode: .alwaysDelayedRedirectToPair)
+        defer { server.stop() }
+
+        let repairFlags = RepairFlagRecorder()
+        let selection = WorkspaceT3ThreadSelection(
+            hostID: UUID(),
+            environmentID: "env-1",
+            threadID: "thread-loop"
+        )
+        let model = T3ThreadWebViewModel(
+            selection: selection,
+            hostKey: "delayed-pair-\(UUID().uuidString)",
+            title: "Loop test",
+            websiteDataStoreProvider: { .nonPersistent() },
+            prepareEndpoint: { _, forceRePair in
+                repairFlags.record(forceRePair)
+                return T3PreparedWebViewEndpoint(
+                    origin: server.origin,
+                    dataStoreIdentifier: T3CodeHostDataStoreIdentifier.uuid(forHostKey: "loop"),
+                    environmentID: "env-1"
+                )
+            }
+        )
+        defer { model.shutdown() }
+
+        model.ensureLoaded()
+        let deadline = Date().addingTimeInterval(5.0)
+        while Date() < deadline {
+            if case .failed = model.loadState {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+
+        // Initial load (false) + exactly one automatic re-pair (true), then fails closed.
+        #expect(repairFlags.snapshot == [false, true])
+        if case let .failed(message) = model.loadState {
+            #expect(message.contains("expired"))
+        } else {
+            Issue
+                .record(
+                    "Expected failed loadState after repeated delayed /pair redirects, got \(model.loadState)"
+                )
+        }
+    }
+
+    @Test(
+        "Rejects a saved watch when the host's T3 environment ID changed and retries failed panes on recovery"
+    )
+    @MainActor
+    func rejectsMismatchedEnvironmentAndRetriesFailedPaneOnRecovery() async throws {
+        let selection = WorkspaceT3ThreadSelection(
+            hostID: UUID(),
+            environmentID: "env-old",
+            threadID: "thread-1"
+        )
+        let mismatchModel = T3ThreadWebViewModel(
+            selection: selection,
+            hostKey: "env-mismatch-\(UUID().uuidString)",
+            title: "Old Env Thread",
+            websiteDataStoreProvider: { .nonPersistent() }
+        ) { _ in
+            T3PreparedWebViewEndpoint(
+                origin: URL(string: "http://127.0.0.1:45100")!,
+                dataStoreIdentifier: T3CodeHostDataStoreIdentifier.uuid(forHostKey: "mismatch"),
+                environmentID: "env-new"
+            )
+        }
+        defer { mismatchModel.shutdown() }
+
+        mismatchModel.ensureLoaded()
+        try await Task.sleep(for: .milliseconds(80))
+        if case let .failed(message) = mismatchModel.loadState {
+            #expect(message.contains("environment changed"))
+        } else {
+            Issue.record("Expected environment-change failure, got \(mismatchModel.loadState)")
+        }
+
+        // A pane whose initial load failed while offline (loadedOrigin == nil)
+        // must automatically retry once reconcileServerOrigin reports a live origin.
+        let attempts = LoadCallCounter()
+        let recoveryModel = T3ThreadWebViewModel(
+            selection: selection,
+            hostKey: "offline-recovery-\(UUID().uuidString)",
+            title: "Offline Thread",
+            websiteDataStoreProvider: { .nonPersistent() }
+        ) { _ in
+            let attempt = attempts.next()
+            if attempt == 1 {
+                throw T3CodeEndpointError.serverUnavailable
+            }
+            return T3PreparedWebViewEndpoint(
+                origin: URL(string: "http://127.0.0.1:45200")!,
+                dataStoreIdentifier: T3CodeHostDataStoreIdentifier.uuid(forHostKey: "recovery"),
+                environmentID: "env-old"
+            )
+        }
+        defer { recoveryModel.shutdown() }
+
+        recoveryModel.ensureLoaded()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(attempts.count == 1)
+        #expect(recoveryModel.loadedOrigin == nil)
+
+        recoveryModel.reconcileServerOrigin(URL(string: "http://127.0.0.1:45200")!)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(attempts.count == 2)
+        #expect(recoveryModel.loadedOrigin?.absoluteString == "http://127.0.0.1:45200")
+    }
 }
 
 private final class LoadCallCounter: @unchecked Sendable {
@@ -1223,9 +1403,15 @@ private final class RepairFlagRecorder: @unchecked Sendable {
 /// First request serves an HTML page that calls `history.replaceState(null, "", "/pair")`;
 /// subsequent requests serve a normal thread page.
 private final class LocalSPATestServer: @unchecked Sendable {
+    enum Mode {
+        case redirectFirstRequestToPair
+        case normalSPA
+        case alwaysDelayedRedirectToPair
+    }
+
     let origin: URL
     private let listenFD: Int32
-    private let redirectFirstRequestToPair: Bool
+    private let mode: Mode
     private let queue = DispatchQueue(label: "t3.spa.test.server")
     private let lock = NSLock()
     private var stopped = false
@@ -1235,8 +1421,12 @@ private final class LocalSPATestServer: @unchecked Sendable {
         lock.withLock { requestCount }
     }
 
-    init(redirectFirstRequestToPair: Bool = true) throws {
-        self.redirectFirstRequestToPair = redirectFirstRequestToPair
+    convenience init(redirectFirstRequestToPair: Bool = true) throws {
+        try self.init(mode: redirectFirstRequestToPair ? .redirectFirstRequestToPair : .normalSPA)
+    }
+
+    init(mode: Mode) throws {
+        self.mode = mode
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         var reuse: Int32 = 1
@@ -1294,10 +1484,20 @@ private final class LocalSPATestServer: @unchecked Sendable {
                     self.requestCount += 1
                     return self.requestCount
                 }
-                let body = if redirectFirstRequestToPair, count == 1 {
+                let body = switch mode {
+                case .redirectFirstRequestToPair where count == 1:
                     "<!doctype html><html><body><script>history.replaceState(null,'','/pair');</script></body></html>"
-                } else {
-                    "<!doctype html><html><body><main>ready</main></body></html>"
+                case .alwaysDelayedRedirectToPair:
+                    "<!doctype html><html><body><main>booting</main><script>setTimeout(() => history.replaceState(null,'','/pair'), 60);</script></body></html>"
+                default:
+                    """
+                    <!doctype html><html><body><main></main><script>
+                    const render = () => { document.querySelector('main').textContent = location.pathname; };
+                    const origPush = history.pushState.bind(history);
+                    history.pushState = function(s, t, u) { origPush(s, t, u); render(); };
+                    render();
+                    </script></body></html>
+                    """
                 }
                 let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
                 _ = response.withCString { ptr in

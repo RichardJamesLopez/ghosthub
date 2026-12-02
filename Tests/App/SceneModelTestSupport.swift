@@ -684,6 +684,12 @@ func makeModel(
         tmuxSessionValidationDiscovery: tmuxSessionValidationDiscovery,
         herdrSessionDiscovery: herdrSessionDiscovery,
         backendTerminalDiscovery: backendTerminalDiscovery,
+        t3CodeDiscovery: { _, _ in .unavailable },
+        t3CodeServerSearch: { _, _ in [] },
+        t3WatchlistStore: T3CodeWatchlistStore(
+            fileURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("ghosthub-test-t3-watchlist-\(UUID().uuidString).json")
+        ),
         backendTerminalValidationDiscovery: backendTerminalValidationDiscovery,
         rexWindowCreation: rexWindowCreation,
         zellijSessionDiscovery: zellijSessionDiscovery,

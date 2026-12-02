@@ -153,16 +153,6 @@ public struct T3ThreadFinderPopover: View {
                 .textFieldStyle(.plain)
                 .font(.callout)
                 .focused($isSearchFocused)
-                .onSubmit {
-                    let current = items
-                    guard let id = resolvedSelectedID(in: current),
-                          let item = current.first(where: { $0.id == id })
-                    else {
-                        return
-                    }
-                    onOpen(item.selection, item.thread)
-                    onDismiss()
-                }
             if isSearchingServers {
                 ProgressView()
                     .controlSize(.mini)
@@ -359,10 +349,12 @@ public struct T3ThreadFinderPopover: View {
     private func scheduleServerSearch(for rawQuery: String) {
         serverSearchTask?.cancel()
         serverSearchTask = nil
+        // Clear previous query's server hits immediately so pressing Return
+        // during the debounce window can never open a stale search hit.
+        serverHits = []
 
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 2, let onSearchServers else {
-            serverHits = []
             isSearchingServers = false
             return
         }

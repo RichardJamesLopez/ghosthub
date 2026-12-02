@@ -35,7 +35,16 @@ enum T3ThreadNavigationPolicy {
         guard let scheme = targetURL.scheme?.lowercased() else { return .cancel }
 
         if !isMainFrame {
-            return allowedSubframeSchemes.contains(scheme) ? .allow : .cancel
+            guard allowedSubframeSchemes.contains(scheme) else { return .cancel }
+            // Never allow a subframe to hit a different loopback port (cookies are
+            // scoped by hostname, independent of port, so another local listener
+            // on 127.0.0.1 could otherwise receive the host's T3 session cookie).
+            if scheme == "http" || scheme == "https",
+               T3CodeRuntimeProbe.isLoopbackOrigin(targetURL),
+               !isSameOrigin(targetURL, serverOrigin: serverOrigin) {
+                return .cancel
+            }
+            return .allow
         }
 
         if isSameOrigin(targetURL, serverOrigin: serverOrigin) {
@@ -178,9 +187,10 @@ final class T3ThreadWebViewModel: ObservableObject {
         case failed(String)
     }
 
-    typealias EndpointPreparer = @Sendable (_ forceRepair: Bool) async throws
+    typealias EndpointPreparer = @Sendable (_ forceRepair: Bool, _ forceRePair: Bool) async throws
         -> T3PreparedWebViewEndpoint
     typealias AppearancePayloadProvider = @MainActor () -> T3ResolvedAppearancePayload
+    typealias WebsiteDataStoreProvider = @MainActor () -> WKWebsiteDataStore
 
     @Published private(set) var loadState: LoadState = .loading
     @Published private(set) var selection: WorkspaceT3ThreadSelection
@@ -190,11 +200,13 @@ final class T3ThreadWebViewModel: ObservableObject {
 
     private let prepareEndpoint: EndpointPreparer
     private let appearancePayloadProvider: AppearancePayloadProvider
+    private let websiteDataStoreProvider: WebsiteDataStoreProvider
 
     private(set) var webView: WKWebView?
     private(set) var loadedOrigin: URL?
     private var coordinator: NavigationCoordinator?
     private var loadTask: Task<Void, Never>?
+    private var repairResetTask: Task<Void, Never>?
     private var hasStartedLoad = false
     private var hasAttemptedRepair = false
     private var hasAttemptedLoadRecovery = false
@@ -207,17 +219,22 @@ final class T3ThreadWebViewModel: ObservableObject {
         title: String,
         appearancePayloadProvider: @escaping AppearancePayloadProvider = {
             SettingsStore.shared.resolvedT3AppearancePayload
-        }
+        },
+        websiteDataStoreProvider: WebsiteDataStoreProvider? = nil
     ) {
         self.selection = selection
         self.hostKey = hostKey
         self.title = title
         self.appearancePayloadProvider = appearancePayloadProvider
-        prepareEndpoint = { forceRepair in
+        self.websiteDataStoreProvider = websiteDataStoreProvider ?? {
+            T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+        }
+        prepareEndpoint = { forceRepair, forceRePair in
             try await T3CodeHostEndpointManager.shared.prepareWebViewLoad(
                 hostKey: hostKey,
                 on: commandHost,
-                forceRepair: forceRepair
+                forceRepair: forceRepair,
+                forceRePair: forceRePair
             )
         }
     }
@@ -232,18 +249,48 @@ final class T3ThreadWebViewModel: ObservableObject {
                 interfaceAppearance: .system
             )
         },
+        websiteDataStoreProvider: WebsiteDataStoreProvider? = nil,
         prepareEndpoint: @escaping EndpointPreparer
     ) {
         self.selection = selection
         self.hostKey = hostKey
         self.title = title
         self.appearancePayloadProvider = appearancePayloadProvider
+        self.websiteDataStoreProvider = websiteDataStoreProvider ?? {
+            T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+        }
         self.prepareEndpoint = prepareEndpoint
+    }
+
+    init(
+        selection: WorkspaceT3ThreadSelection,
+        hostKey: String,
+        title: String,
+        appearancePayloadProvider: @escaping AppearancePayloadProvider = {
+            T3DesktopClientSettingsReader.resolvedPayload(
+                preferences: T3AppearancePreferences(),
+                interfaceAppearance: .system
+            )
+        },
+        websiteDataStoreProvider: WebsiteDataStoreProvider? = nil,
+        prepareEndpoint: @escaping @Sendable (_ forceRepair: Bool) async throws
+            -> T3PreparedWebViewEndpoint
+    ) {
+        self.selection = selection
+        self.hostKey = hostKey
+        self.title = title
+        self.appearancePayloadProvider = appearancePayloadProvider
+        self.websiteDataStoreProvider = websiteDataStoreProvider ?? {
+            T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+        }
+        self.prepareEndpoint = { forceRepair, forceRePair in
+            try await prepareEndpoint(forceRepair || forceRePair)
+        }
     }
 
     func ensureLoaded() {
         guard !hasStartedLoad else { return }
-        startLoad(forceRepair: false)
+        startLoad(forceRepair: false, forceRePair: false)
     }
 
     /// Switches to another thread on the same host. When the T3 SPA is already
@@ -258,7 +305,20 @@ final class T3ThreadWebViewModel: ObservableObject {
         selection = newSelection
         title = newTitle
 
+        let expectedPath = T3ThreadSummary.encodedThreadPath(
+            environmentID: newSelection.environmentID,
+            threadID: newSelection.threadID
+        )
         if sameThread {
+            if loadState == .ready,
+               loadTask == nil,
+               let webView,
+               let expectedPath,
+               webView.url?.path != expectedPath,
+               let script = Self.spaNavigateScript(encodedPath: expectedPath) {
+                webView.evaluateJavaScript(script) { _, _ in }
+                return
+            }
             ensureLoaded()
             return
         }
@@ -269,13 +329,10 @@ final class T3ThreadWebViewModel: ObservableObject {
               let loadedOrigin,
               webView.url?.host?.lowercased() == loadedOrigin.host?.lowercased(),
               webView.url?.port == loadedOrigin.port,
-              let encodedPath = T3ThreadSummary.encodedThreadPath(
-                  environmentID: newSelection.environmentID,
-                  threadID: newSelection.threadID
-              ),
+              let encodedPath = expectedPath,
               let script = Self.spaNavigateScript(encodedPath: encodedPath)
         else {
-            startLoad(forceRepair: false)
+            startLoad(forceRepair: false, forceRePair: false)
             return
         }
 
@@ -283,7 +340,7 @@ final class T3ThreadWebViewModel: ObservableObject {
             guard let self, error != nil else { return }
             Task { @MainActor [weak self] in
                 guard let self, selection == newSelection else { return }
-                startLoad(forceRepair: false)
+                startLoad(forceRepair: false, forceRePair: false)
             }
         }
     }
@@ -311,7 +368,9 @@ final class T3ThreadWebViewModel: ObservableObject {
     }
 
     func reload(forceRepair: Bool = false) {
-        hasAttemptedRepair = forceRepair
+        repairResetTask?.cancel()
+        repairResetTask = nil
+        hasAttemptedRepair = false
         hasAttemptedLoadRecovery = forceRepair
         if let webView {
             installUserScripts(
@@ -319,7 +378,7 @@ final class T3ThreadWebViewModel: ObservableObject {
                 appearancePayload: appearancePayloadProvider()
             )
         }
-        startLoad(forceRepair: forceRepair)
+        startLoad(forceRepair: forceRepair, forceRePair: false)
     }
 
     /// Updates the document-start scripts and live-applies T3 appearance
@@ -344,14 +403,19 @@ final class T3ThreadWebViewModel: ObservableObject {
     }
 
     /// Automatically reloads the webview when a remote host's SSH tunnel
-    /// reconnects on a new loopback port (for example, after laptop sleep or
-    /// a network drop).
+    /// reconnects on a new loopback port, or retries a pane whose initial load
+    /// failed while the host was offline (`loadedOrigin == nil`).
     func reconcileServerOrigin(_ origin: URL) {
-        guard hasStartedLoad,
-              loadTask == nil,
-              let loadedOrigin,
-              loadedOrigin != origin
-        else {
+        guard hasStartedLoad, loadTask == nil else {
+            return
+        }
+        let failedBeforeConnecting: Bool
+        if loadedOrigin == nil, case .failed = loadState {
+            failedBeforeConnecting = true
+        } else {
+            failedBeforeConnecting = false
+        }
+        guard failedBeforeConnecting || (loadedOrigin != nil && loadedOrigin != origin) else {
             return
         }
         reload(forceRepair: false)
@@ -360,6 +424,8 @@ final class T3ThreadWebViewModel: ObservableObject {
     func shutdown() {
         loadTask?.cancel()
         loadTask = nil
+        repairResetTask?.cancel()
+        repairResetTask = nil
         hasStartedLoad = false
         loadedOrigin = nil
         coordinator?.invalidate()
@@ -372,8 +438,10 @@ final class T3ThreadWebViewModel: ObservableObject {
         coordinator = nil
     }
 
-    private func startLoad(forceRepair: Bool) {
+    private func startLoad(forceRepair: Bool, forceRePair: Bool) {
         loadTask?.cancel()
+        repairResetTask?.cancel()
+        repairResetTask = nil
         hasStartedLoad = true
         loadState = .loading
         // Create the WKWebView immediately so SwiftUI attaches it with a
@@ -391,11 +459,19 @@ final class T3ThreadWebViewModel: ObservableObject {
                 }
             }
             do {
-                let endpoint = try await prepare(forceRepair)
+                let endpoint = try await prepare(forceRepair, forceRePair)
                 guard let self, !Task.isCancelled else { return }
-                let resolvedEnvironment = endpoint.environmentID.isEmpty
-                    ? environmentID
-                    : endpoint.environmentID
+                if !environmentID.isEmpty,
+                   !endpoint.environmentID.isEmpty,
+                   environmentID != endpoint.environmentID {
+                    loadState = .failed(
+                        "This T3 Code host's environment changed. Re-open the thread from the T3 finder."
+                    )
+                    return
+                }
+                let resolvedEnvironment = environmentID.isEmpty
+                    ? endpoint.environmentID
+                    : environmentID
                 guard let targetURL = T3ThreadSummary.threadURL(
                     origin: endpoint.origin,
                     environmentID: resolvedEnvironment,
@@ -420,9 +496,7 @@ final class T3ThreadWebViewModel: ObservableObject {
             return webView
         }
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = T3CodeHostEndpointManager.websiteDataStore(
-            forHostKey: hostKey
-        )
+        configuration.websiteDataStore = websiteDataStoreProvider()
         // Enforce WebKit's user-gesture gate so background scripts cannot open
         // browser windows, while click-triggered `window.open` (such as PR
         // links in T3 Code) still reaches `createWebViewWith`.
@@ -437,15 +511,32 @@ final class T3ThreadWebViewModel: ObservableObject {
 
         let coordinator = NavigationCoordinator(
             onFinish: { [weak self] in
-                self?.hasAttemptedRepair = false
-                self?.hasAttemptedLoadRecovery = false
-                self?.loadState = .ready
+                guard let self else { return }
+                hasAttemptedLoadRecovery = false
+                loadState = .ready
+                // Keep `hasAttemptedRepair` sticky across immediate post-load
+                // client-side `/pair` redirects so a rejected cookie cannot
+                // trigger an unbounded re-pairing loop; only clear it after
+                // the page stays authenticated off `/pair` for a settle window.
+                repairResetTask?.cancel()
+                if hasAttemptedRepair {
+                    repairResetTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(3))
+                        guard let self, !Task.isCancelled else { return }
+                        if !T3ThreadNavigationPolicy.isPairingURL(
+                            webView?.url,
+                            serverOrigin: loadedOrigin
+                        ) {
+                            hasAttemptedRepair = false
+                        }
+                    }
+                }
             },
             onFail: { [weak self] message in
                 guard let self else { return }
                 if lastLoadUsedFastPath, !hasAttemptedLoadRecovery, loadTask == nil {
                     hasAttemptedLoadRecovery = true
-                    startLoad(forceRepair: true)
+                    startLoad(forceRepair: true, forceRePair: false)
                     return
                 }
                 loadState = .failed(message)
@@ -463,6 +554,8 @@ final class T3ThreadWebViewModel: ObservableObject {
     }
 
     private func handlePairingRedirect() {
+        repairResetTask?.cancel()
+        repairResetTask = nil
         // Ignore duplicate KVO/didFinish callbacks while a repair load is already running.
         guard loadTask == nil else { return }
         guard !hasAttemptedRepair else {
@@ -470,7 +563,7 @@ final class T3ThreadWebViewModel: ObservableObject {
             return
         }
         hasAttemptedRepair = true
-        startLoad(forceRepair: true)
+        startLoad(forceRepair: true, forceRePair: true)
     }
 
     private func installUserScripts(

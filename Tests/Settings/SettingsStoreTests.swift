@@ -1050,6 +1050,7 @@ final class SettingsStoreTests {
           "chatWidth": "full",
           "fontSizeInterface": 15,
           "fontSizeCode": 25,
+          "fontSizePrompt": 1e19,
           "fontFamilySans": "Inter",
           "appearanceContrast": 110,
           "diffLayout": "split",
@@ -1079,6 +1080,7 @@ final class SettingsStoreTests {
         #expect(inheritedObject["chatWidth"] as? String == "full")
         #expect(inheritedObject["fontSizeInterface"] as? Int == 15)
         #expect(inheritedObject["fontSizeCode"] as? Int == 18)
+        #expect(inheritedObject["fontSizePrompt"] == nil)
         #expect(inheritedObject["fontFamilySans"] as? String == "Inter")
         #expect(inheritedObject["appearanceContrast"] as? Int == 110)
         #expect(inheritedObject["diffLayout"] as? String == "split")

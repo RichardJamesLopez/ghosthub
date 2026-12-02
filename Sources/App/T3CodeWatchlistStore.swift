@@ -179,37 +179,11 @@ final class T3CodeWatchlistStore: @unchecked Sendable {
     }
 
     private static func writeToDisk(_ threads: [WatchedT3Thread], fileURL: URL) {
-        let directory = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
         let envelope = StorageEnvelope(threads: threads)
         guard let data = try? encoder.encode(envelope) else {
             return
         }
-        let tempURL = directory.appendingPathComponent(
-            ".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp"
-        )
-        do {
-            try data.write(to: tempURL, options: .atomic)
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o600],
-                ofItemAtPath: tempURL.path
-            )
-            _ = try? FileManager.default.replaceItemAt(fileURL, withItemAt: tempURL)
-            if FileManager.default.fileExists(atPath: tempURL.path) {
-                try? FileManager.default.removeItem(at: fileURL)
-                try FileManager.default.moveItem(at: tempURL, to: fileURL)
-            }
-            try? FileManager.default.setAttributes(
-                [.posixPermissions: 0o600],
-                ofItemAtPath: fileURL.path
-            )
-        } catch {
-            try? FileManager.default.removeItem(at: tempURL)
-        }
+        T3CodeSecureFileWriter.writeAtomically(data, to: fileURL)
     }
 
     private func postChangeNotification(_ threads: [WatchedT3Thread]) {
