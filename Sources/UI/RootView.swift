@@ -2215,7 +2215,7 @@ public struct RootView: View {
            let activeT3Thread,
            let host = snapshot.host(id: activeT3Thread.hostID),
            let view = content.t3ThreadContentBuilder?(host, activeT3Thread) {
-            view.id(activeT3Thread)
+            view.id(activeT3Thread.hostID)
         } else if activeTmuxSession == nil,
                   activeHerdrSession == nil,
                   activeZellijSession == nil,

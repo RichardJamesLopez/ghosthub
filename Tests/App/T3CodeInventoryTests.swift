@@ -929,6 +929,64 @@ struct T3CodeInventoryTests {
         #expect(callCounter.count == 2)
         #expect(model.loadedOrigin?.absoluteString == "http://127.0.0.1:45002")
     }
+
+    @Test(
+        "Navigates between threads on the same host via history.pushState without reloading the SPA"
+    )
+    @MainActor
+    func navigatesSameHostThreadsWithoutSPAReload() async throws {
+        let server = try LocalSPATestServer(redirectFirstRequestToPair: false)
+        defer { server.stop() }
+
+        let hostID = UUID()
+        let threadA = WorkspaceT3ThreadSelection(
+            hostID: hostID,
+            environmentID: "env-1",
+            threadID: "thread-a"
+        )
+        let threadB = WorkspaceT3ThreadSelection(
+            hostID: hostID,
+            environmentID: "env-1",
+            threadID: "thread-b"
+        )
+
+        let prepareCounter = LoadCallCounter()
+        let model = T3ThreadWebViewModel(
+            selection: threadA,
+            hostKey: "spa-nav-\(UUID().uuidString)",
+            title: "Thread A"
+        ) { _ in
+            _ = prepareCounter.next()
+            return T3PreparedWebViewEndpoint(
+                origin: server.origin,
+                dataStoreIdentifier: T3CodeHostDataStoreIdentifier.uuid(forHostKey: "spa-nav-test"),
+                environmentID: "env-1"
+            )
+        }
+        defer { model.shutdown() }
+
+        model.ensureLoaded()
+        let readyDeadline = Date().addingTimeInterval(4.0)
+        while Date() < readyDeadline, model.loadState != .ready {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(model.loadState == .ready)
+        #expect(prepareCounter.count == 1)
+        #expect(server.totalRequests == 1)
+
+        // Switching to thread B on the same host pushes the route client-side
+        // without calling prepareEndpoint or requesting a new HTML document.
+        model.navigate(to: threadB, title: "Thread B")
+        let navDeadline = Date().addingTimeInterval(2.0)
+        while Date() < navDeadline, model.webView?.url?.path != "/env-1/thread-b" {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(model.selection == threadB)
+        #expect(model.title == "Thread B")
+        #expect(model.webView?.url?.path == "/env-1/thread-b")
+        #expect(prepareCounter.count == 1)
+        #expect(server.totalRequests == 1)
+    }
 }
 
 private final class LoadCallCounter: @unchecked Sendable {
@@ -966,12 +1024,18 @@ private final class RepairFlagRecorder: @unchecked Sendable {
 private final class LocalSPATestServer: @unchecked Sendable {
     let origin: URL
     private let listenFD: Int32
+    private let redirectFirstRequestToPair: Bool
     private let queue = DispatchQueue(label: "t3.spa.test.server")
     private let lock = NSLock()
     private var stopped = false
     private var requestCount = 0
 
-    init() throws {
+    var totalRequests: Int {
+        lock.withLock { requestCount }
+    }
+
+    init(redirectFirstRequestToPair: Bool = true) throws {
+        self.redirectFirstRequestToPair = redirectFirstRequestToPair
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
         var reuse: Int32 = 1
@@ -1029,10 +1093,10 @@ private final class LocalSPATestServer: @unchecked Sendable {
                     self.requestCount += 1
                     return self.requestCount
                 }
-                let body = if count == 1 {
+                let body = if redirectFirstRequestToPair, count == 1 {
                     "<!doctype html><html><body><script>history.replaceState(null,'','/pair');</script></body></html>"
                 } else {
-                    "<!doctype html><html><body><main>repaired</main></body></html>"
+                    "<!doctype html><html><body><main>ready</main></body></html>"
                 }
                 let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
                 _ = response.withCString { ptr in

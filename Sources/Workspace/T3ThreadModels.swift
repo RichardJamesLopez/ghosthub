@@ -95,18 +95,32 @@ public struct T3ThreadSummary: Codable, Equatable, Hashable, Sendable {
         return threadURL(forOrigin: origin)
     }
 
+    public static func encodedThreadPath(
+        environmentID: String,
+        threadID: String
+    ) -> String? {
+        guard let encodedEnvironment = percentEncodePathSegment(environmentID),
+              let encodedThread = percentEncodePathSegment(threadID)
+        else {
+            return nil
+        }
+        return "/\(encodedEnvironment)/\(encodedThread)"
+    }
+
     public static func threadURL(
         origin: URL,
         environmentID: String,
         threadID: String
     ) -> URL? {
         guard var components = URLComponents(url: origin, resolvingAgainstBaseURL: false),
-              let encodedEnvironment = percentEncodePathSegment(environmentID),
-              let encodedThread = percentEncodePathSegment(threadID)
+              let encodedPath = encodedThreadPath(
+                  environmentID: environmentID,
+                  threadID: threadID
+              )
         else {
             return nil
         }
-        components.percentEncodedPath = "/\(encodedEnvironment)/\(encodedThread)"
+        components.percentEncodedPath = encodedPath
         return components.url
     }
 

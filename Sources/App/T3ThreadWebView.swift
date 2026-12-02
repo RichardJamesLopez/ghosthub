@@ -99,10 +99,10 @@ final class T3ThreadWebViewModel: ObservableObject {
         -> T3PreparedWebViewEndpoint
 
     @Published private(set) var loadState: LoadState = .loading
+    @Published private(set) var selection: WorkspaceT3ThreadSelection
+    @Published private(set) var title: String
 
-    let selection: WorkspaceT3ThreadSelection
     let hostKey: String
-    let title: String
 
     private let prepareEndpoint: EndpointPreparer
 
@@ -148,6 +148,70 @@ final class T3ThreadWebViewModel: ObservableObject {
     func ensureLoaded() {
         guard !hasStartedLoad else { return }
         startLoad(forceRepair: false)
+    }
+
+    /// Switches to another thread on the same host. When the T3 SPA is already
+    /// booted and ready on the same origin, navigates client-side via
+    /// `history.pushState` (triggering TanStack Router's push listener) so
+    /// switching threads takes milliseconds with zero SPA reload.
+    func navigate(
+        to newSelection: WorkspaceT3ThreadSelection,
+        title newTitle: String
+    ) {
+        let sameThread = selection == newSelection
+        selection = newSelection
+        title = newTitle
+
+        if sameThread {
+            ensureLoaded()
+            return
+        }
+
+        guard loadState == .ready,
+              loadTask == nil,
+              let webView,
+              let loadedOrigin,
+              webView.url?.host?.lowercased() == loadedOrigin.host?.lowercased(),
+              webView.url?.port == loadedOrigin.port,
+              let encodedPath = T3ThreadSummary.encodedThreadPath(
+                  environmentID: newSelection.environmentID,
+                  threadID: newSelection.threadID
+              ),
+              let script = Self.spaNavigateScript(encodedPath: encodedPath)
+        else {
+            startLoad(forceRepair: false)
+            return
+        }
+
+        webView.evaluateJavaScript(script) { [weak self] _, error in
+            guard let self, error != nil else { return }
+            Task { @MainActor [weak self] in
+                guard let self, selection == newSelection else { return }
+                startLoad(forceRepair: false)
+            }
+        }
+    }
+
+    private static func spaNavigateScript(encodedPath: String) -> String? {
+        guard let jsonPathData = try? JSONEncoder().encode(encodedPath),
+              let jsonPath = String(data: jsonPathData, encoding: .utf8)
+        else {
+            return nil
+        }
+        return """
+        (() => {
+          const next = \(jsonPath);
+          if (window.location.pathname === next) return true;
+          const current = (window.history.state && typeof window.history.state === "object")
+            ? window.history.state
+            : {};
+          const nextIndex = typeof current.__TSR_index === "number"
+            ? current.__TSR_index + 1
+            : 1;
+          window.history.pushState({ ...current, __TSR_index: nextIndex }, "", next);
+          return true;
+        })();
+        """
     }
 
     func reload(forceRepair: Bool = false) {
@@ -508,7 +572,7 @@ struct T3ThreadWebView: View {
         .onAppear {
             model.ensureLoaded()
         }
-        .task(id: model.selection) {
+        .task(id: model.hostKey) {
             model.ensureLoaded()
         }
     }
