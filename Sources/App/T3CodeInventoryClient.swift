@@ -1,9 +1,11 @@
+import CryptoKit
 import Darwin
 import Foundation
+import GhosthubTransport
 import GhosthubWorkspace
 import WebKit
 
-/// Result of polling a local T3 Code server for threads.
+/// Result of polling a host's T3 Code server for threads.
 enum T3CodeDiscoveryResult: Equatable, Sendable {
     case available([T3ThreadSummary])
     case unavailable
@@ -27,6 +29,27 @@ struct T3CodeEnvironmentDescriptor: Codable, Equatable, Sendable {
     let orchestrationProtocolVersion: Int?
 }
 
+/// Derives a deterministic persistent WKWebsiteDataStore identifier per durable
+/// host key so hosts sharing identical cookie names never overwrite each other.
+enum T3CodeHostDataStoreIdentifier {
+    static func uuid(forHostKey hostKey: String) -> UUID {
+        let normalized = hostKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let input = "ghosthub.t3code.datastore.v1:\(normalized.isEmpty ? "local" : normalized)"
+        let digest = Array(SHA256.hash(data: Data(input.utf8)))
+        var bytes = Array(digest.prefix(16))
+        // Stamp RFC 4122 version 5 / variant bits for a canonical UUID.
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        let tuple: uuid_t = (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        )
+        return UUID(uuid: tuple)
+    }
+}
+
 enum T3CodePairOutputParser {
     static func parseToken(from output: String) -> String? {
         for rawLine in output.split(whereSeparator: \.isNewline) {
@@ -41,8 +64,131 @@ enum T3CodePairOutputParser {
     }
 }
 
+/// Pure shell command builders and output parsers for per-host T3 Code probing
+/// and pairing. Ghosthub attaches only and never installs, starts, or stops T3.
+enum T3CodeRuntimeProbe {
+    static let beginMarker = "GHOSTHUB_T3_RUNTIME_BEGIN"
+    static let endMarker = "GHOSTHUB_T3_RUNTIME_END"
+
+    /// Read-only POSIX shell command that reads `server-runtime.json` and
+    /// verifies the recorded PID is still alive.
+    static let runtimeStateCommand = """
+    t3_home="${T3CODE_HOME:-$HOME/.t3}"
+    runtime_file="$t3_home/userdata/server-runtime.json"
+    [ -r "$runtime_file" ] || exit 10
+    json="$(cat "$runtime_file")"
+    pid="$(printf '%s' "$json" | sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p' | head -n 1)"
+    [ -n "$pid" ] || exit 11
+    kill -0 "$pid" 2>/dev/null || exit 12
+    printf '\(beginMarker)\\n%s\\n\(endMarker)\\n' "$json"
+    """
+
+    /// Resolves the installed `t3` binary on a host without requiring it on
+    /// `PATH`: first checks T3's versioned runtime directory, then the running
+    /// server's `/proc/<pid>/exe` (Linux), then `command -v t3`.
+    static func pairCommand(runtime: T3CodeRuntimeState) -> String {
+        let safeVersion = sanitizedVersion(runtime.serverVersion) ?? ""
+        let pidString = runtime.pid > 0 ? String(runtime.pid) : ""
+        return """
+        t3_home="${T3CODE_HOME:-$HOME/.t3}"
+        t3_bin=""
+        if [ -n '\(safeVersion)' ] && [ -x "$t3_home/runtime/versions/\(safeVersion)/t3" ]; then
+          t3_bin="$t3_home/runtime/versions/\(safeVersion)/t3"
+        fi
+        if [ -z "$t3_bin" ] && [ -n '\(pidString)' ] && [ -L "/proc/\(pidString)/exe" ]; then
+          proc_exe="$(readlink -f "/proc/\(pidString)/exe" 2>/dev/null || true)"
+          case "$proc_exe" in
+            */t3) [ -x "$proc_exe" ] && t3_bin="$proc_exe" ;;
+          esac
+        fi
+        if [ -z "$t3_bin" ]; then
+          t3_bin="$(command -v t3 2>/dev/null || true)"
+        fi
+        [ -n "$t3_bin" ] || exit 127
+        "$t3_bin" pair --ttl 5m --label ghosthub
+        """
+    }
+
+    enum RuntimeParseOutcome: Equatable, Sendable {
+        case running(T3CodeRuntimeState)
+        case unavailable
+        case failure(String)
+    }
+
+    static func parseRuntimeState(
+        status: Int32,
+        stdout: String,
+        stderr: String
+    ) -> RuntimeParseOutcome {
+        if status == 10 || status == 11 || status == 12 {
+            return .unavailable
+        }
+        guard status == 0 else {
+            let trimmed = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failure(trimmed.isEmpty ? "exit \(status)" : trimmed)
+        }
+        guard let payload = extractMarkedPayload(from: stdout),
+              let data = payload.data(using: .utf8),
+              let state = try? JSONDecoder().decode(T3CodeRuntimeState.self, from: data),
+              state.pid > 0,
+              (1 ... 65535).contains(state.port),
+              let originURL = URL(string: state.origin),
+              isLoopbackOrigin(originURL)
+        else {
+            return .unavailable
+        }
+        return .running(state)
+    }
+
+    static func isLoopbackOrigin(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased()
+        else {
+            return false
+        }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+    }
+
+    static func sanitizedVersion(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.range(of: "^[0-9A-Za-z._-]+$", options: .regularExpression) != nil,
+              !trimmed.contains("..")
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func extractMarkedPayload(from output: String) -> String? {
+        guard let beginRange = output.range(of: beginMarker),
+              let endRange = output.range(
+                  of: endMarker,
+                  range: beginRange.upperBound ..< output.endIndex
+              )
+        else {
+            return nil
+        }
+        let body = output[beginRange.upperBound ..< endRange.lowerBound]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return body.isEmpty ? nil : body
+    }
+}
+
 enum T3CodeShellParser {
     static let defaultRecentSettledLimit = 8
+
+    /// Non-terminal `OrchestrationV2RunStatus` values from T3 Code contracts.
+    /// Terminal statuses (`completed`, `interrupted`, `failed`, `cancelled`,
+    /// `rolled_back`) and `idle` are never treated as running.
+    static let activeRunStatuses: Set<String> = [
+        "preparing",
+        "queued",
+        "starting",
+        "running",
+        "waiting",
+    ]
 
     private struct ShellSnapshot: Decodable {
         let projects: [Project]?
@@ -162,8 +308,8 @@ enum T3CodeShellParser {
                 (thread.linkedPullRequest != nil || thread.branchPullRequest != nil) ? 1 : 0
             )
             let isRunning = thread.activeRunId != nil
-                || (thread.activityRunStatus != nil && thread.activityRunStatus != "idle")
-                || thread.status == "running"
+                || thread.activityRunStatus.map(Self.activeRunStatuses.contains) == true
+                || thread.status.map(Self.activeRunStatuses.contains) == true
             return T3ThreadSummary(
                 environmentID: environmentID,
                 threadID: thread.id,
@@ -198,105 +344,636 @@ enum T3CodeShellParser {
     }
 }
 
-/// Coordinates authentication with a local T3 Code server and shares its
-/// session cookie with Ghosthub's dedicated WKWebsiteDataStore.
-actor T3CodeSessionAuthStore {
-    static let shared = T3CodeSessionAuthStore()
+/// Prepared loopback origin and host-isolated WebKit store ready for a webview.
+struct T3PreparedWebViewEndpoint: Sendable {
+    let origin: URL
+    let dataStoreIdentifier: UUID
+    let environmentID: String
+}
 
-    /// Deterministic identifier for Ghosthub's isolated persistent WebKit store.
-    static let webDataStoreIdentifier = UUID(
-        uuidString: "7B6E689D-2C2E-4F4A-A394-4A43C5E874B2"
-    )!
+/// Maintains one local loopback SSH forward (`127.0.0.1:<local> -> 127.0.0.1:<remote>`)
+/// backed by a borrowed `KwtSSHConnection` lease.
+private final class T3CodeSSHTunnel: @unchecked Sendable {
+    let localPort: Int
+    let remotePort: Int
+    let routeIdentity: String
+    let localOrigin: URL
 
-    enum AuthError: LocalizedError {
-        case invalidOrigin(String)
-        case cliUnavailable
-        case pairingFailed(String)
-        case tokenMissing
-        case sessionExchangeFailed(Int)
-        case missingSessionCookie
+    private let process: Process
+    private let connection: KwtSSHConnection
+    private let stderrPipe: Pipe
 
-        var errorDescription: String? {
-            switch self {
-            case let .invalidOrigin(origin):
-                return "Invalid T3 Code server origin: \(origin)"
-            case .cliUnavailable:
-                return "The `t3` CLI is unavailable."
-            case let .pairingFailed(detail):
-                return "T3 Code pairing failed: \(detail)"
-            case .tokenMissing:
-                return "T3 Code pairing did not return a token."
-            case let .sessionExchangeFailed(status):
-                return "T3 Code rejected the pairing token (HTTP \(status))."
-            case .missingSessionCookie:
-                return "T3 Code did not issue a session cookie."
+    init(
+        localPort: Int,
+        remotePort: Int,
+        connection: KwtSSHConnection,
+        process: Process,
+        stderrPipe: Pipe
+    ) {
+        self.localPort = localPort
+        self.remotePort = remotePort
+        routeIdentity = connection.routeIdentity
+        localOrigin = URL(string: "http://127.0.0.1:\(localPort)")!
+        self.connection = connection
+        self.process = process
+        self.stderrPipe = stderrPipe
+    }
+
+    var isAlive: Bool {
+        process.isRunning
+    }
+
+    func stop() async {
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+        if process.isRunning {
+            process.terminate()
+            let proc = process
+            await BlockingTask.run {
+                let deadline = Date().addingTimeInterval(1.5)
+                while proc.isRunning, Date() < deadline {
+                    usleep(20_000)
+                }
+                if proc.isRunning {
+                    kill(proc.processIdentifier, SIGKILL)
+                    proc.waitUntilExit()
+                }
             }
         }
+        try? await connection.release()
     }
 
-    private struct SessionStatusResponse: Decodable {
-        let authenticated: Bool
+    static func open(
+        host: SSHHostInfo,
+        remotePort: Int,
+        commandLease: KwtSSHCommandLease
+    ) async throws -> T3CodeSSHTunnel {
+        let connection = try await commandLease.acquire(on: host)
+        var lastError: Error = T3CodeEndpointError.tunnelFailed("Unable to bind local port.")
+
+        for _ in 0 ..< 3 {
+            guard let localPort = reserveEphemeralLoopbackPort() else {
+                lastError = T3CodeEndpointError.tunnelFailed("Unable to allocate local port.")
+                continue
+            }
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            var arguments = [
+                "-N",
+                "-o", "BatchMode=yes",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ConnectTimeout=10",
+            ]
+            arguments.append(contentsOf: connection.arguments)
+            if let sshPort = host.port {
+                arguments.append(contentsOf: ["-p", String(sshPort)])
+            }
+            let target = host.user.map { "\($0)@\(host.hostname)" } ?? host.hostname
+            arguments.append(contentsOf: [
+                "-L", "127.0.0.1:\(localPort):127.0.0.1:\(remotePort)",
+                "--", target,
+            ])
+            process.arguments = arguments
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = FileHandle.nullDevice
+            let stderrPipe = Pipe()
+            process.standardError = stderrPipe
+            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+                _ = handle.availableData
+            }
+
+            do {
+                try process.run()
+            } catch {
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                lastError = error
+                continue
+            }
+
+            let tunnel = T3CodeSSHTunnel(
+                localPort: localPort,
+                remotePort: remotePort,
+                connection: connection,
+                process: process,
+                stderrPipe: stderrPipe
+            )
+            if await waitUntilReachable(tunnel: tunnel, timeout: 6.0) {
+                return tunnel
+            }
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            if process.isRunning {
+                process.terminate()
+                process.waitUntilExit()
+            }
+            lastError = T3CodeEndpointError.tunnelFailed(
+                "T3 Code tunnel to \(host.hostname):\(remotePort) did not become ready."
+            )
+        }
+
+        try? await connection.release()
+        throw lastError
     }
 
-    private var cookiesByOrigin: [String: HTTPCookie] = [:]
-    private var inFlightAuthByOrigin: [String: Task<HTTPCookie, Error>] = [:]
-    private let commandRunner: AccountCommandRunner
-
-    init(commandRunner: AccountCommandRunner = AccountCommandRunner()) {
-        self.commandRunner = commandRunner
+    private static func waitUntilReachable(
+        tunnel: T3CodeSSHTunnel,
+        timeout: TimeInterval
+    ) async -> Bool {
+        let probeURL = tunnel.localOrigin.appendingPathComponent(".well-known/t3/environment")
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            guard tunnel.isAlive else { return false }
+            var request = URLRequest(url: probeURL)
+            request.timeoutInterval = 1.0
+            if let (_, response) = try? await T3CodeHostEndpoint.ephemeralURLSession.data(
+                for: request
+            ), let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(120))
+        }
+        return false
     }
 
-    @MainActor
-    static func sharedWebsiteDataStore() -> WKWebsiteDataStore {
-        WKWebsiteDataStore(forIdentifier: webDataStoreIdentifier)
+    private static func reserveEphemeralLoopbackPort() -> Int? {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var reuse: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else { return nil }
+
+        var boundAddr = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.getsockname(fd, sockPtr, &length)
+            }
+        }
+        guard nameResult == 0 else { return nil }
+        let port = Int(UInt16(bigEndian: boundAddr.sin_port))
+        return port > 0 ? port : nil
+    }
+}
+
+enum T3CodeEndpointError: LocalizedError, Sendable {
+    case unsupportedHost
+    case serverUnavailable
+    case cliUnavailable
+    case pairingFailed(String)
+    case tokenMissing
+    case sessionExchangeFailed(Int)
+    case missingSessionCookie
+    case tunnelFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedHost:
+            "T3 Code hosting is supported on local and remote POSIX hosts."
+        case .serverUnavailable:
+            "No running T3 Code server was found on this host."
+        case .cliUnavailable:
+            "The `t3` CLI is unavailable on this host."
+        case let .pairingFailed(detail):
+            "T3 Code pairing failed: \(detail)"
+        case .tokenMissing:
+            "T3 Code pairing did not return a token."
+        case let .sessionExchangeFailed(status):
+            "T3 Code rejected the pairing token (HTTP \(status))."
+        case .missingSessionCookie:
+            "T3 Code did not issue a session cookie."
+        case let .tunnelFailed(detail):
+            detail
+        }
+    }
+}
+
+/// Persists T3 Code session cookies per durable host key under `~/.ghosthub/`
+/// (`0600`) so Ghosthub reuses an existing session across launches and tunnel
+/// port changes instead of minting a new 30-day session on every launch.
+struct T3CodeSessionCookieStore: Sendable {
+    struct StoredCookie: Codable, Equatable, Sendable {
+        let name: String
+        let value: String
+        let domain: String
+        let path: String
+        let expiresAt: Date?
+        let isSecure: Bool
+        let isHTTPOnly: Bool
+
+        init(cookie: HTTPCookie) {
+            name = cookie.name
+            value = cookie.value
+            domain = cookie.domain
+            path = cookie.path
+            expiresAt = cookie.expiresDate
+            isSecure = cookie.isSecure
+            isHTTPOnly = cookie.isHTTPOnly
+        }
+
+        func makeHTTPCookie(for originURL: URL) -> HTTPCookie? {
+            let host = originURL.host ?? domain
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: value,
+                .domain: host,
+                .path: path.isEmpty ? "/" : path,
+                .originURL: originURL,
+            ]
+            if let expiresAt {
+                properties[.expires] = expiresAt
+            }
+            if isSecure {
+                properties[.secure] = "TRUE"
+            }
+            if isHTTPOnly {
+                properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
+            }
+            return HTTPCookie(properties: properties)
+        }
     }
 
-    func ensureAuthenticated(
-        origin: String,
-        forceRepair: Bool = false
-    ) async throws -> HTTPCookie {
-        guard let originURL = URL(string: origin),
-              Self.isLoopbackOrigin(originURL)
+    private let fileURL: URL
+
+    init(fileURL: URL = Self.defaultFileURL()) {
+        self.fileURL = fileURL
+    }
+
+    static func defaultFileURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".ghosthub", isDirectory: true)
+            .appendingPathComponent("t3-sessions.json")
+    }
+
+    func loadCookie(forHostKey hostKey: String, originURL: URL) -> HTTPCookie? {
+        guard let map = readMap(),
+              let stored = map[hostKey]
         else {
-            throw AuthError.invalidOrigin(origin)
+            return nil
+        }
+        if let expiresAt = stored.expiresAt, expiresAt <= Date() {
+            return nil
+        }
+        return stored.makeHTTPCookie(for: originURL)
+    }
+
+    func saveCookie(_ cookie: HTTPCookie, forHostKey hostKey: String) {
+        var map = readMap() ?? [:]
+        map[hostKey] = StoredCookie(cookie: cookie)
+        writeMap(map)
+    }
+
+    func removeCookie(forHostKey hostKey: String) {
+        guard var map = readMap(), map.removeValue(forKey: hostKey) != nil else {
+            return
+        }
+        writeMap(map)
+    }
+
+    private func readMap() -> [String: StoredCookie]? {
+        guard let data = try? Data(contentsOf: fileURL) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode([String: StoredCookie].self, from: data)
+    }
+
+    private func writeMap(_ map: [String: StoredCookie]) {
+        let directory = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(map) else { return }
+
+        let tempURL = directory
+            .appendingPathComponent(".\(fileURL.lastPathComponent).\(UUID().uuidString)")
+        do {
+            try data.write(to: tempURL, options: [])
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: tempURL.path
+            )
+            _ = try FileManager.default.replaceItemAt(fileURL, withItemAt: tempURL)
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+    }
+}
+
+/// Per-host T3 Code coordinator. Owns server probing, an optional SSH loopback
+/// tunnel, persistent cookie reuse against `~/.ghosthub/t3-sessions.json` and
+/// the host's dedicated WebKit data store, and single-flight pairing.
+actor T3CodeHostEndpoint {
+    private struct SessionStatusResponse: Decodable {
+        struct AuthMetadata: Decodable {
+            let sessionCookieName: String?
         }
 
-        if !forceRepair,
-           let cached = cookiesByOrigin[origin],
-           await isSessionValid(originURL: originURL, cookie: cached) {
-            await syncCookieToWebKit(cached)
-            return cached
+        let authenticated: Bool
+        let auth: AuthMetadata?
+    }
+
+    private enum ShellFetchError: Error {
+        case unauthorized
+        case httpStatus(Int)
+    }
+
+    let hostKey: String
+    let dataStoreIdentifier: UUID
+
+    private let commandRunner: AccountCommandRunner
+    private let commandLease: KwtSSHCommandLease
+    private let cookieStore: T3CodeSessionCookieStore
+
+    private var activeTunnel: T3CodeSSHTunnel?
+    private var cachedCookie: HTTPCookie?
+    private var inFlightAuthTask: Task<HTTPCookie, Error>?
+
+    init(
+        hostKey: String,
+        commandRunner: AccountCommandRunner = AccountCommandRunner(),
+        commandLease: KwtSSHCommandLease = KwtSSHCommandLease(),
+        cookieStore: T3CodeSessionCookieStore = T3CodeSessionCookieStore()
+    ) {
+        self.hostKey = hostKey
+        dataStoreIdentifier = T3CodeHostDataStoreIdentifier.uuid(forHostKey: hostKey)
+        self.commandRunner = commandRunner
+        self.commandLease = commandLease
+        self.cookieStore = cookieStore
+    }
+
+    static func supports(_ host: CommandHost) -> Bool {
+        switch host {
+        case .local: true
+        case let .ssh(info): info.platform == .posix
+        }
+    }
+
+    func discoverThreads(on commandHost: CommandHost) async -> T3CodeDiscoveryResult {
+        guard Self.supports(commandHost) else { return .unavailable }
+
+        let runtime: T3CodeRuntimeState
+        switch await probeRuntimeState(on: commandHost) {
+        case let .running(state):
+            runtime = state
+        case .unavailable:
+            await releaseTunnel()
+            return .unavailable
+        case let .failure(message):
+            return .failure(message)
         }
 
-        if let existingTask = inFlightAuthByOrigin[origin] {
-            return try await existingTask.value
+        do {
+            let localOrigin = try await resolveLocalOrigin(
+                for: runtime,
+                on: commandHost
+            )
+            guard let descriptor = await fetchEnvironmentDescriptor(originURL: localOrigin) else {
+                await releaseTunnel()
+                return .unavailable
+            }
+            let protocolVersion = String(descriptor.orchestrationProtocolVersion ?? 2)
+            let cookie = try await ensureAuthenticated(
+                localOrigin: localOrigin,
+                runtime: runtime,
+                commandHost: commandHost,
+                forceRepair: false
+            )
+            let data: Data
+            do {
+                data = try await fetchShellSnapshot(
+                    originURL: localOrigin,
+                    protocolVersion: protocolVersion,
+                    cookie: cookie
+                )
+            } catch ShellFetchError.unauthorized {
+                let refreshed = try await ensureAuthenticated(
+                    localOrigin: localOrigin,
+                    runtime: runtime,
+                    commandHost: commandHost,
+                    forceRepair: true
+                )
+                data = try await fetchShellSnapshot(
+                    originURL: localOrigin,
+                    protocolVersion: protocolVersion,
+                    cookie: refreshed
+                )
+            }
+            let threads = try T3CodeShellParser.parse(
+                data: data,
+                environmentID: descriptor.environmentId,
+                serverOrigin: localOrigin.absoluteString
+            )
+            return .available(threads)
+        } catch T3CodeEndpointError.cliUnavailable, T3CodeEndpointError.serverUnavailable {
+            return .unavailable
+        } catch {
+            return .failure(error.localizedDescription)
+        }
+    }
+
+    func prepareWebViewLoad(
+        on commandHost: CommandHost,
+        forceRepair: Bool
+    ) async throws -> T3PreparedWebViewEndpoint {
+        guard Self.supports(commandHost) else {
+            throw T3CodeEndpointError.unsupportedHost
+        }
+        let runtime: T3CodeRuntimeState
+        switch await probeRuntimeState(on: commandHost) {
+        case let .running(state):
+            runtime = state
+        case .unavailable:
+            await releaseTunnel()
+            throw T3CodeEndpointError.serverUnavailable
+        case let .failure(message):
+            throw T3CodeEndpointError.tunnelFailed(message)
+        }
+
+        let localOrigin = try await resolveLocalOrigin(for: runtime, on: commandHost)
+        guard let descriptor = await fetchEnvironmentDescriptor(originURL: localOrigin) else {
+            await releaseTunnel()
+            throw T3CodeEndpointError.serverUnavailable
+        }
+        let cookie = try await ensureAuthenticated(
+            localOrigin: localOrigin,
+            runtime: runtime,
+            commandHost: commandHost,
+            forceRepair: forceRepair,
+            syncToWebKit: true
+        )
+        _ = cookie
+        return T3PreparedWebViewEndpoint(
+            origin: localOrigin,
+            dataStoreIdentifier: dataStoreIdentifier,
+            environmentID: descriptor.environmentId
+        )
+    }
+
+    func releaseTunnel() async {
+        if let tunnel = activeTunnel {
+            activeTunnel = nil
+            await tunnel.stop()
+        }
+    }
+
+    private func probeRuntimeState(
+        on commandHost: CommandHost
+    ) async -> T3CodeRuntimeProbe.RuntimeParseOutcome {
+        do {
+            return try await commandLease.withConnection(on: commandHost) { connection in
+                let output = await self.runShellCommand(
+                    T3CodeRuntimeProbe.runtimeStateCommand,
+                    on: commandHost,
+                    connection: connection,
+                    timeout: 8
+                )
+                return T3CodeRuntimeProbe.parseRuntimeState(
+                    status: output.status,
+                    stdout: output.stdout,
+                    stderr: output.stderr
+                )
+            }
+        } catch {
+            return .failure(error.localizedDescription)
+        }
+    }
+
+    private func resolveLocalOrigin(
+        for runtime: T3CodeRuntimeState,
+        on commandHost: CommandHost
+    ) async throws -> URL {
+        switch commandHost {
+        case .local:
+            guard let url = URL(string: runtime.origin),
+                  T3CodeRuntimeProbe.isLoopbackOrigin(url)
+            else {
+                throw T3CodeEndpointError.serverUnavailable
+            }
+            return url
+        case let .ssh(info):
+            if let tunnel = activeTunnel,
+               tunnel.isAlive,
+               tunnel.remotePort == runtime.port {
+                return tunnel.localOrigin
+            }
+            await releaseTunnel()
+            let tunnel = try await T3CodeSSHTunnel.open(
+                host: info,
+                remotePort: runtime.port,
+                commandLease: commandLease
+            )
+            activeTunnel = tunnel
+            return tunnel.localOrigin
+        }
+    }
+
+    private func ensureAuthenticated(
+        localOrigin: URL,
+        runtime: T3CodeRuntimeState,
+        commandHost: CommandHost,
+        forceRepair: Bool,
+        syncToWebKit: Bool = false
+    ) async throws -> HTTPCookie {
+        if !forceRepair {
+            if let cached = cachedCookie,
+               await isSessionValid(originURL: localOrigin, cookie: cached) {
+                if syncToWebKit {
+                    await commitCookieToWebKit(cached)
+                }
+                return cached
+            }
+            if let persisted = await loadValidPersistedCookie(originURL: localOrigin) {
+                cachedCookie = persisted
+                if syncToWebKit {
+                    await commitCookieToWebKit(persisted)
+                }
+                return persisted
+            }
+        }
+
+        if let existingTask = inFlightAuthTask {
+            let cookie = try await existingTask.value
+            if syncToWebKit {
+                await commitCookieToWebKit(cookie)
+            }
+            return cookie
         }
 
         let task = Task<HTTPCookie, Error> {
-            let cookie = try await self.pairAndExchangeCookie(originURL: originURL)
-            await self.syncCookieToWebKit(cookie)
+            let cookie = try await self.pairAndExchangeCookie(
+                localOrigin: localOrigin,
+                runtime: runtime,
+                commandHost: commandHost
+            )
+            self.cookieStore.saveCookie(cookie, forHostKey: self.hostKey)
             return cookie
         }
-        inFlightAuthByOrigin[origin] = task
-        defer { inFlightAuthByOrigin[origin] = nil }
+        inFlightAuthTask = task
+        defer { inFlightAuthTask = nil }
 
         let cookie = try await task.value
-        cookiesByOrigin[origin] = cookie
+        cachedCookie = cookie
+        if syncToWebKit {
+            await commitCookieToWebKit(cookie)
+        }
         return cookie
     }
 
-    func invalidate(origin: String) {
-        cookiesByOrigin.removeValue(forKey: origin)
+    private func loadValidPersistedCookie(originURL: URL) async -> HTTPCookie? {
+        if let stored = cookieStore.loadCookie(forHostKey: hostKey, originURL: originURL),
+           await isSessionValid(originURL: originURL, cookie: stored) {
+            return stored
+        }
+        let expectedCookieName = await fetchExpectedSessionCookieName(originURL: originURL)
+        let storedCookies = await readPersistedCookies()
+        let candidates = storedCookies.filter { cookie in
+            guard cookie.name.hasPrefix("t3_session") else { return false }
+            if let expectedCookieName, cookie.name != expectedCookieName {
+                return false
+            }
+            let domain = cookie.domain.lowercased()
+            return domain == "127.0.0.1"
+                || domain == ".127.0.0.1"
+                || domain == "localhost"
+                || domain == "::1"
+        }
+        for cookie in candidates {
+            if await isSessionValid(originURL: originURL, cookie: cookie) {
+                cookieStore.saveCookie(cookie, forHostKey: hostKey)
+                return cookie
+            }
+        }
+        return nil
     }
 
-    static func isLoopbackOrigin(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host?.lowercased()
+    private func fetchExpectedSessionCookieName(originURL: URL) async -> String? {
+        let url = originURL.appendingPathComponent("api/auth/session")
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 3
+        guard let (data, response) = try? await Self.ephemeralURLSession.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(SessionStatusResponse.self, from: data)
         else {
-            return false
+            return nil
         }
-        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+        return decoded.auth?.sessionCookieName
     }
 
     private func isSessionValid(originURL: URL, cookie: HTTPCookie) async -> Bool {
@@ -319,9 +996,13 @@ actor T3CodeSessionAuthStore {
         }
     }
 
-    private func pairAndExchangeCookie(originURL: URL) async throws -> HTTPCookie {
-        let token = try await mintPairingToken()
-        let exchangeURL = originURL.appendingPathComponent("api/auth/browser-session")
+    private func pairAndExchangeCookie(
+        localOrigin: URL,
+        runtime: T3CodeRuntimeState,
+        commandHost: CommandHost
+    ) async throws -> HTTPCookie {
+        let token = try await mintPairingToken(runtime: runtime, on: commandHost)
+        let exchangeURL = localOrigin.appendingPathComponent("api/auth/browser-session")
         var request = URLRequest(url: exchangeURL)
         request.httpMethod = "POST"
         request.timeoutInterval = 8
@@ -330,152 +1011,101 @@ actor T3CodeSessionAuthStore {
 
         let (_, response) = try await Self.ephemeralURLSession.data(for: request)
         guard let http = response as? HTTPURLResponse else {
-            throw AuthError.sessionExchangeFailed(0)
+            throw T3CodeEndpointError.sessionExchangeFailed(0)
         }
         guard (200 ..< 300).contains(http.statusCode) else {
-            throw AuthError.sessionExchangeFailed(http.statusCode)
+            throw T3CodeEndpointError.sessionExchangeFailed(http.statusCode)
         }
         let headerFields = http.allHeaderFields.reduce(into: [String: String]()) { partial, item in
             if let key = item.key as? String, let value = item.value as? String {
                 partial[key] = value
             }
         }
-        let cookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: originURL)
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: headerFields, for: localOrigin)
         guard let sessionCookie = cookies
             .first(where: { $0.name.hasPrefix("t3_session") }) ?? cookies.first else {
-            throw AuthError.missingSessionCookie
+            throw T3CodeEndpointError.missingSessionCookie
         }
         return sessionCookie
     }
 
-    private func mintPairingToken() async throws -> String {
-        let runner = commandRunner
-        let result = await BlockingTask.run {
-            runner.runLocalLoginShell(
-                command: "command -v t3 >/dev/null 2>&1 || exit 127; t3 pair --ttl 5m --label ghosthub",
-                timeout: 12
+    private func mintPairingToken(
+        runtime: T3CodeRuntimeState,
+        on commandHost: CommandHost
+    ) async throws -> String {
+        let command = T3CodeRuntimeProbe.pairCommand(runtime: runtime)
+        let result = try await commandLease.withConnection(on: commandHost) { connection in
+            await self.runShellCommand(
+                command,
+                on: commandHost,
+                connection: connection,
+                timeout: 15
             )
         }
         if result.status == 127 {
-            throw AuthError.cliUnavailable
+            throw T3CodeEndpointError.cliUnavailable
         }
         guard result.status == 0 else {
             let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw AuthError.pairingFailed(detail.isEmpty ? "exit \(result.status)" : detail)
+            throw T3CodeEndpointError
+                .pairingFailed(detail.isEmpty ? "exit \(result.status)" : detail)
         }
         guard let token = T3CodePairOutputParser.parseToken(from: result.stdout) else {
-            throw AuthError.tokenMissing
+            throw T3CodeEndpointError.tokenMissing
         }
         return token
     }
 
-    private func syncCookieToWebKit(_ cookie: HTTPCookie) async {
-        await MainActor.run {
-            Self.sharedWebsiteDataStore().httpCookieStore.setCookie(cookie)
-        }
-    }
-
-    private static let ephemeralURLSession: URLSession = {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpCookieAcceptPolicy = .never
-        configuration.httpShouldSetCookies = false
-        configuration.urlCache = nil
-        return URLSession(configuration: configuration)
-    }()
-}
-
-/// Discovers threads from a locally running T3 Code server.
-struct T3CodeInventoryClient: Sendable {
-    private let authStore: T3CodeSessionAuthStore
-    private let runtimeStatePathProvider: @Sendable () -> URL
-
-    init(
-        authStore: T3CodeSessionAuthStore = .shared,
-        runtimeStatePathProvider: @escaping @Sendable () -> URL = Self.defaultRuntimeStatePath
-    ) {
-        self.authStore = authStore
-        self.runtimeStatePathProvider = runtimeStatePathProvider
-    }
-
-    static func defaultRuntimeStatePath() -> URL {
-        let env = ProcessInfo.processInfo.environment
-        if let explicitHome = env["T3CODE_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicitHome.isEmpty {
-            return URL(fileURLWithPath: explicitHome, isDirectory: true)
-                .appendingPathComponent("userdata/server-runtime.json")
-        }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".t3/userdata/server-runtime.json")
-    }
-
-    func discoverLocalThreads() async -> T3CodeDiscoveryResult {
-        guard let runtime = readLiveRuntimeState(),
-              let originURL = URL(string: runtime.origin),
-              T3CodeSessionAuthStore.isLoopbackOrigin(originURL)
-        else {
-            return .unavailable
-        }
-
-        guard let descriptor = await fetchEnvironmentDescriptor(originURL: originURL) else {
-            return .unavailable
-        }
-
-        let protocolVersion = String(descriptor.orchestrationProtocolVersion ?? 2)
-        do {
-            let cookie = try await authStore.ensureAuthenticated(origin: runtime.origin)
-            let data: Data
-            do {
-                data = try await fetchShellSnapshot(
-                    originURL: originURL,
-                    protocolVersion: protocolVersion,
-                    cookie: cookie
-                )
-            } catch ShellFetchError.unauthorized {
-                let refreshed = try await authStore.ensureAuthenticated(
-                    origin: runtime.origin,
-                    forceRepair: true
-                )
-                data = try await fetchShellSnapshot(
-                    originURL: originURL,
-                    protocolVersion: protocolVersion,
-                    cookie: refreshed
+    private func runShellCommand(
+        _ command: String,
+        on commandHost: CommandHost,
+        connection: KwtSSHConnection?,
+        timeout: TimeInterval
+    ) async -> AccountCommandOutput {
+        let runner = commandRunner
+        switch commandHost {
+        case .local:
+            return await BlockingTask.run {
+                runner.runLocalLoginShell(command: command, timeout: timeout)
+            }
+        case let .ssh(info):
+            return await commandLease.runCommand(using: connection) { arguments in
+                runner.runRemoteLoginShell(
+                    host: info,
+                    connectionArguments: arguments,
+                    command: command,
+                    timeout: timeout,
+                    retryPolicy: .never
                 )
             }
-            let threads = try T3CodeShellParser.parse(
-                data: data,
-                environmentID: descriptor.environmentId,
-                serverOrigin: runtime.origin
-            )
-            return .available(threads)
-        } catch T3CodeSessionAuthStore.AuthError.cliUnavailable {
-            return .unavailable
-        } catch {
-            return .failure(error.localizedDescription)
         }
     }
 
-    private enum ShellFetchError: Error {
-        case unauthorized
-        case httpStatus(Int)
+    private func readPersistedCookies() async -> [HTTPCookie] {
+        await Self.readPersistedCookies(hostKey: hostKey)
     }
 
-    private func readLiveRuntimeState() -> T3CodeRuntimeState? {
-        let url = runtimeStatePathProvider()
-        guard let data = try? Data(contentsOf: url),
-              let state = try? JSONDecoder().decode(T3CodeRuntimeState.self, from: data),
-              state.pid > 0,
-              Self.isProcessAlive(state.pid)
-        else {
-            return nil
-        }
-        return state
+    /// Awaits WebKit's completion handler so the cookie is committed before
+    /// any WKWebView starts navigating.
+    private func commitCookieToWebKit(_ cookie: HTTPCookie) async {
+        await Self.commitCookieToWebKit(cookie, hostKey: hostKey)
     }
 
-    private static func isProcessAlive(_ pid: Int32) -> Bool {
-        if kill(pid, 0) == 0 {
-            return true
-        }
-        return errno == EPERM
+    @MainActor
+    private static func readPersistedCookies(
+        hostKey: String
+    ) async -> [HTTPCookie] {
+        let store = T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+        return await store.httpCookieStore.allCookies()
+    }
+
+    @MainActor
+    private static func commitCookieToWebKit(
+        _ cookie: HTTPCookie,
+        hostKey: String
+    ) async {
+        let store = T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+        await store.httpCookieStore.setCookie(cookie)
     }
 
     private func fetchEnvironmentDescriptor(
@@ -485,7 +1115,7 @@ struct T3CodeInventoryClient: Sendable {
         var request = URLRequest(url: url)
         request.timeoutInterval = 3
         do {
-            let (data, response) = try await Self.urlSession.data(for: request)
+            let (data, response) = try await Self.ephemeralURLSession.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
                 return nil
             }
@@ -506,7 +1136,7 @@ struct T3CodeInventoryClient: Sendable {
         request.setValue(protocolVersion, forHTTPHeaderField: "x-t3-orchestration-protocol")
         request.setValue("\(cookie.name)=\(cookie.value)", forHTTPHeaderField: "Cookie")
 
-        let (data, response) = try await Self.urlSession.data(for: request)
+        let (data, response) = try await Self.ephemeralURLSession.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw ShellFetchError.httpStatus(0)
         }
@@ -519,11 +1149,79 @@ struct T3CodeInventoryClient: Sendable {
         return data
     }
 
-    private static let urlSession: URLSession = {
+    fileprivate static let ephemeralURLSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieAcceptPolicy = .never
         configuration.httpShouldSetCookies = false
         configuration.urlCache = nil
         return URLSession(configuration: configuration)
     }()
+}
+
+/// App-wide registry of per-host T3 Code endpoints.
+actor T3CodeHostEndpointManager {
+    static let shared = T3CodeHostEndpointManager()
+
+    @MainActor
+    private static var retainedDataStoresByHostKey: [String: WKWebsiteDataStore] = [:]
+
+    private var endpointsByHostKey: [String: T3CodeHostEndpoint] = [:]
+
+    @MainActor
+    static func websiteDataStore(forHostKey hostKey: String) -> WKWebsiteDataStore {
+        let key = hostKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = key.isEmpty ? "local" : key
+        if let existing = retainedDataStoresByHostKey[normalized] {
+            return existing
+        }
+        let store = WKWebsiteDataStore(
+            forIdentifier: T3CodeHostDataStoreIdentifier.uuid(forHostKey: normalized)
+        )
+        retainedDataStoresByHostKey[normalized] = store
+        return store
+    }
+
+    func endpoint(forHostKey hostKey: String) -> T3CodeHostEndpoint {
+        let key = hostKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = key.isEmpty ? "local" : key
+        if let existing = endpointsByHostKey[normalized] {
+            return existing
+        }
+        let created = T3CodeHostEndpoint(hostKey: normalized)
+        endpointsByHostKey[normalized] = created
+        return created
+    }
+
+    func discoverThreads(
+        hostKey: String,
+        on commandHost: CommandHost
+    ) async -> T3CodeDiscoveryResult {
+        await endpoint(forHostKey: hostKey).discoverThreads(on: commandHost)
+    }
+
+    func prepareWebViewLoad(
+        hostKey: String,
+        on commandHost: CommandHost,
+        forceRepair: Bool
+    ) async throws -> T3PreparedWebViewEndpoint {
+        try await endpoint(forHostKey: hostKey).prepareWebViewLoad(
+            on: commandHost,
+            forceRepair: forceRepair
+        )
+    }
+
+    func releaseTunnel(forHostKey hostKey: String) async {
+        let normalized = hostKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let endpoint = endpointsByHostKey[normalized.isEmpty ? "local" : normalized] else {
+            return
+        }
+        await endpoint.releaseTunnel()
+    }
+
+    func shutdownAll() async {
+        let endpoints = Array(endpointsByHostKey.values)
+        for endpoint in endpoints {
+            await endpoint.releaseTunnel()
+        }
+    }
 }

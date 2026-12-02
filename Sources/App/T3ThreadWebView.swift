@@ -1,11 +1,81 @@
 import AppKit
 import Foundation
+import GhosthubTransport
 import GhosthubWorkspace
 import SwiftUI
 import WebKit
 
+/// Pure navigation policy for embedded T3 Code thread webviews.
+enum T3ThreadNavigationPolicy {
+    enum Action: Equatable, Sendable {
+        case allow
+        case cancel
+        case openExternal(URL)
+        case triggerRepair
+    }
+
+    private static let externalBrowserSchemes: Set<String> = ["http", "https"]
+    private static let allowedSubframeSchemes: Set<String> = [
+        "http",
+        "https",
+        "about",
+        "blob",
+        "data",
+    ]
+
+    static func navigationDecision(
+        targetURL: URL?,
+        serverOrigin: URL?,
+        isMainFrame: Bool,
+        isLinkActivated: Bool
+    ) -> Action {
+        guard let targetURL else { return .cancel }
+        guard let scheme = targetURL.scheme?.lowercased() else { return .cancel }
+
+        if !isMainFrame {
+            return allowedSubframeSchemes.contains(scheme) ? .allow : .cancel
+        }
+
+        if isSameOrigin(targetURL, serverOrigin: serverOrigin) {
+            if targetURL.path == "/pair" {
+                return .triggerRepair
+            }
+            return .allow
+        }
+
+        // Only open cross-origin http(s) URLs in the external browser when the
+        // user explicitly clicked a link. Script redirects, meta refreshes,
+        // and non-web schemes (file://, ssh://, vscode://, etc.) are blocked.
+        if isLinkActivated, externalBrowserSchemes.contains(scheme) {
+            return .openExternal(targetURL)
+        }
+        return .cancel
+    }
+
+    static func popupDecision(
+        targetURL: URL?,
+        isLinkActivated: Bool
+    ) -> Action {
+        guard isLinkActivated,
+              let targetURL,
+              let scheme = targetURL.scheme?.lowercased(),
+              externalBrowserSchemes.contains(scheme)
+        else {
+            return .cancel
+        }
+        return .openExternal(targetURL)
+    }
+
+    static func isSameOrigin(_ url: URL, serverOrigin: URL?) -> Bool {
+        guard let serverOrigin else { return false }
+        return url.scheme?.lowercased() == serverOrigin.scheme?.lowercased()
+            && url.host?.lowercased() == serverOrigin.host?.lowercased()
+            && url.port == serverOrigin.port
+    }
+}
+
 /// Hosts a single pinned T3 Code thread inside an isolated WKWebView backed by
-/// Ghosthub's dedicated persistent WebKit data store.
+/// that host's dedicated persistent WebKit data store.
 @MainActor
 final class T3ThreadWebViewModel: ObservableObject {
     enum LoadState: Equatable {
@@ -14,34 +84,55 @@ final class T3ThreadWebViewModel: ObservableObject {
         case failed(String)
     }
 
+    typealias EndpointPreparer = @Sendable (_ forceRepair: Bool) async throws
+        -> T3PreparedWebViewEndpoint
+
     @Published private(set) var loadState: LoadState = .loading
 
     let selection: WorkspaceT3ThreadSelection
-    let threadURL: URL
-    let serverOrigin: String
+    let hostKey: String
     let title: String
+
+    private let prepareEndpoint: EndpointPreparer
 
     private(set) var webView: WKWebView?
     private var coordinator: NavigationCoordinator?
     private var loadTask: Task<Void, Never>?
+    private var hasStartedLoad = false
     private var hasAttemptedRepair = false
 
     init(
         selection: WorkspaceT3ThreadSelection,
-        threadURL: URL,
-        serverOrigin: String,
+        hostKey: String,
+        commandHost: CommandHost,
         title: String
     ) {
         self.selection = selection
-        self.threadURL = threadURL
-        self.serverOrigin = serverOrigin
+        self.hostKey = hostKey
         self.title = title
+        prepareEndpoint = { forceRepair in
+            try await T3CodeHostEndpointManager.shared.prepareWebViewLoad(
+                hostKey: hostKey,
+                on: commandHost,
+                forceRepair: forceRepair
+            )
+        }
+    }
+
+    init(
+        selection: WorkspaceT3ThreadSelection,
+        hostKey: String,
+        title: String,
+        prepareEndpoint: @escaping EndpointPreparer
+    ) {
+        self.selection = selection
+        self.hostKey = hostKey
+        self.title = title
+        self.prepareEndpoint = prepareEndpoint
     }
 
     func ensureLoaded() {
-        if webView != nil, case .ready = loadState {
-            return
-        }
+        guard !hasStartedLoad else { return }
         startLoad(forceRepair: false)
     }
 
@@ -53,6 +144,7 @@ final class T3ThreadWebViewModel: ObservableObject {
     func shutdown() {
         loadTask?.cancel()
         loadTask = nil
+        hasStartedLoad = false
         if let webView {
             webView.stopLoading()
             webView.navigationDelegate = nil
@@ -64,20 +156,37 @@ final class T3ThreadWebViewModel: ObservableObject {
 
     private func startLoad(forceRepair: Bool) {
         loadTask?.cancel()
+        hasStartedLoad = true
         loadState = .loading
         // Create the WKWebView immediately so SwiftUI attaches it with a
         // real non-zero frame before the initial navigation starts.
         let view = ensureWebView()
 
-        let origin = serverOrigin
-        let targetURL = threadURL
+        let prepare = prepareEndpoint
+        let environmentID = selection.environmentID
+        let threadID = selection.threadID
+
         loadTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, !Task.isCancelled {
+                    self.loadTask = nil
+                }
+            }
             do {
-                _ = try await T3CodeSessionAuthStore.shared.ensureAuthenticated(
-                    origin: origin,
-                    forceRepair: forceRepair
-                )
-                guard self != nil, !Task.isCancelled else { return }
+                let endpoint = try await prepare(forceRepair)
+                guard let self, !Task.isCancelled else { return }
+                let resolvedEnvironment = endpoint.environmentID.isEmpty
+                    ? environmentID
+                    : endpoint.environmentID
+                guard let targetURL = T3ThreadSummary.threadURL(
+                    origin: endpoint.origin,
+                    environmentID: resolvedEnvironment,
+                    threadID: threadID
+                ) else {
+                    loadState = .failed("Unable to build T3 Code thread URL.")
+                    return
+                }
+                coordinator?.updateServerOrigin(endpoint.origin)
                 view.load(URLRequest(url: targetURL))
             } catch {
                 guard let self, !Task.isCancelled else { return }
@@ -91,15 +200,17 @@ final class T3ThreadWebViewModel: ObservableObject {
             return webView
         }
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = T3CodeSessionAuthStore.sharedWebsiteDataStore()
+        configuration.websiteDataStore = T3CodeHostEndpointManager.websiteDataStore(
+            forHostKey: hostKey
+        )
         configuration.userContentController.addUserScript(Self.pinnedThreadUserScript())
 
         let view = WKWebView(frame: .zero, configuration: configuration)
         view.allowsMagnification = true
 
         let coordinator = NavigationCoordinator(
-            serverOrigin: URL(string: serverOrigin),
             onFinish: { [weak self] in
+                self?.hasAttemptedRepair = false
                 self?.loadState = .ready
             },
             onFail: { [weak self] message in
@@ -162,13 +273,13 @@ final class T3ThreadWebViewModel: ObservableObject {
 
     @MainActor
     private final class NavigationCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        private let serverOrigin: URL?
+        private var serverOrigin: URL?
         private let onFinish: () -> Void
         private let onFail: (String) -> Void
         private let onPairingRequired: () -> Void
 
         init(
-            serverOrigin: URL?,
+            serverOrigin: URL? = nil,
             onFinish: @escaping () -> Void,
             onFail: @escaping (String) -> Void,
             onPairingRequired: @escaping () -> Void
@@ -179,8 +290,14 @@ final class T3ThreadWebViewModel: ObservableObject {
             self.onPairingRequired = onPairingRequired
         }
 
+        func updateServerOrigin(_ origin: URL) {
+            serverOrigin = origin
+        }
+
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            if let currentURL = webView.url, currentURL.path == "/pair" {
+            if let currentURL = webView.url,
+               T3ThreadNavigationPolicy.isSameOrigin(currentURL, serverOrigin: serverOrigin),
+               currentURL.path == "/pair" {
                 onPairingRequired()
                 return
             }
@@ -208,26 +325,26 @@ final class T3ThreadWebViewModel: ObservableObject {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {
-            guard let targetURL = navigationAction.request.url else {
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            let isLinkActivated = navigationAction.navigationType == .linkActivated
+            let decision = T3ThreadNavigationPolicy.navigationDecision(
+                targetURL: navigationAction.request.url,
+                serverOrigin: serverOrigin,
+                isMainFrame: isMainFrame,
+                isLinkActivated: isLinkActivated
+            )
+            switch decision {
+            case .allow:
                 decisionHandler(.allow)
-                return
-            }
-            if isSameOrigin(targetURL) {
-                if targetURL.path == "/pair" {
-                    decisionHandler(.cancel)
-                    onPairingRequired()
-                    return
-                }
-                decisionHandler(.allow)
-                return
-            }
-            if let scheme = targetURL.scheme?.lowercased(),
-               scheme == "http" || scheme == "https" {
-                NSWorkspace.shared.open(targetURL)
+            case .cancel:
                 decisionHandler(.cancel)
-                return
+            case let .openExternal(url):
+                NSWorkspace.shared.open(url)
+                decisionHandler(.cancel)
+            case .triggerRepair:
+                decisionHandler(.cancel)
+                onPairingRequired()
             }
-            decisionHandler(.allow)
         }
 
         func webView(
@@ -236,17 +353,14 @@ final class T3ThreadWebViewModel: ObservableObject {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            if let targetURL = navigationAction.request.url {
-                NSWorkspace.shared.open(targetURL)
+            let decision = T3ThreadNavigationPolicy.popupDecision(
+                targetURL: navigationAction.request.url,
+                isLinkActivated: navigationAction.navigationType == .linkActivated
+            )
+            if case let .openExternal(url) = decision {
+                NSWorkspace.shared.open(url)
             }
             return nil
-        }
-
-        private func isSameOrigin(_ url: URL) -> Bool {
-            guard let serverOrigin else { return false }
-            return url.scheme?.lowercased() == serverOrigin.scheme?.lowercased()
-                && url.host?.lowercased() == serverOrigin.host?.lowercased()
-                && url.port == serverOrigin.port
         }
 
         private func handleError(_ error: Error) {

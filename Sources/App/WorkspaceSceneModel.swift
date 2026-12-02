@@ -253,7 +253,9 @@ final class WorkspaceSceneModel: ObservableObject {
     private var t3ThreadFreshHostIDs: Set<UUID> = []
     private var t3CodeDiscoveryGeneration = 0
     private var t3CodeDiscoveryTask: Task<Void, Never>?
-    private let t3CodeDiscovery: @Sendable () async -> T3CodeDiscoveryResult
+    private var t3CodeDiscoveryTargets: [UUID: CommandHost] = [:]
+    private let t3CodeDiscovery: @Sendable (_ hostKey: String, _ host: CommandHost) async
+        -> T3CodeDiscoveryResult
     /// Whether each host's last Rex listing found a running server.
     private var rexAvailabilityByHost: [UUID: Bool] = [:]
     private var backendTerminalDiscoveryFailuresByHost: [UUID: String] = [:]
@@ -1511,9 +1513,11 @@ final class WorkspaceSceneModel: ObservableObject {
         backendTerminalDiscovery: @escaping BackendTerminalDiscovery = { host in
             await BackendTerminalInventoryClient().discover(on: host)
         },
-        t3CodeDiscovery: @escaping @Sendable () async -> T3CodeDiscoveryResult = {
-            await T3CodeInventoryClient().discoverLocalThreads()
-        },
+        t3CodeDiscovery: @escaping @Sendable (_ hostKey: String, _ host: CommandHost) async
+            -> T3CodeDiscoveryResult = {
+                hostKey, host in
+                await T3CodeHostEndpointManager.shared.discoverThreads(hostKey: hostKey, on: host)
+            },
         backendTerminalValidationDiscovery:
         @escaping BackendTerminalValidationDiscovery = { host, kind, arguments in
             await BlockingTask.run(priority: .userInitiated) {
@@ -2479,7 +2483,7 @@ final class WorkspaceSceneModel: ObservableObject {
                 return
             case let .t3Thread(thread):
                 applyRestoredSelection(resolvedSelection)
-                openT3Thread(thread)
+                openT3Thread(thread, isRestoration: true)
             case nil:
                 applyRestoredSelection(resolvedSelection)
             }
@@ -17189,23 +17193,47 @@ extension WorkspaceSceneModel {
 extension WorkspaceSceneModel {
     private func scheduleT3CodeDiscovery(restarting: Bool = false) {
         guard !isShutDown, herdrDiscoveryEnabled else { return }
-        guard let localHostID = inventoryHosts.first(where: { $0.value == .local })?.key else {
-            return
+        let targets = inventoryHosts.filter {
+            T3CodeHostEndpoint.supports($0.value)
         }
-        if !restarting, t3CodeDiscoveryTask != nil {
+        guard !targets.isEmpty else { return }
+        if !restarting, t3CodeDiscoveryTask != nil,
+           targets == t3CodeDiscoveryTargets {
             return
         }
         t3CodeDiscoveryGeneration += 1
         let generation = t3CodeDiscoveryGeneration
         t3CodeDiscoveryTask?.cancel()
+        t3CodeDiscoveryTargets = targets
+
+        var hostKeysByID: [UUID: String] = [:]
+        for (hostID, host) in targets {
+            let key = snapshot.host(id: hostID)?.configKey
+                ?? (host == .local ? "local" : hostID.uuidString)
+            hostKeysByID[hostID] = key
+        }
         let discovery = t3CodeDiscovery
         t3CodeDiscoveryTask = Task { [weak self] in
-            let result = await discovery()
-            guard let self, !Task.isCancelled,
-                  generation == t3CodeDiscoveryGeneration
-            else { return }
+            await withTaskGroup(of: (UUID, T3CodeDiscoveryResult).self) { group in
+                for (hostID, host) in targets {
+                    let hostKey = hostKeysByID[hostID] ?? hostID.uuidString
+                    group.addTask {
+                        let result = await discovery(hostKey, host)
+                        return (hostID, result)
+                    }
+                }
+                for await (hostID, result) in group {
+                    guard let self, !Task.isCancelled,
+                          generation == self.t3CodeDiscoveryGeneration
+                    else {
+                        group.cancelAll()
+                        return
+                    }
+                    self.applyT3CodeDiscovery(result, hostID: hostID)
+                }
+            }
+            guard let self, generation == t3CodeDiscoveryGeneration else { return }
             t3CodeDiscoveryTask = nil
-            applyT3CodeDiscovery(result, hostID: localHostID)
         }
     }
 
@@ -17217,11 +17245,19 @@ extension WorkspaceSceneModel {
         case let .available(threads):
             t3ThreadsByHost[hostID] = threads
             t3ThreadFreshHostIDs.insert(hostID)
+            if let active = activeT3ThreadSelection,
+               active.hostID == hostID,
+               !threads.contains(where: { $0.matches(active) }) {
+                closeT3Thread(active)
+            }
         case .unavailable:
             t3ThreadsByHost[hostID] = []
             t3ThreadFreshHostIDs.insert(hostID)
+            if let active = activeT3ThreadSelection, active.hostID == hostID {
+                closeT3Thread(active)
+            }
         case .failure:
-            // Keep the last thread listing across a transient failure.
+            // Keep the last thread listing and active view across a transient failure.
             t3ThreadFreshHostIDs.insert(hostID)
         }
         applyRuntimeInventoryOverlayIfNeeded(hostID: hostID)
@@ -17229,8 +17265,15 @@ extension WorkspaceSceneModel {
         attemptPendingRestoration()
     }
 
-    func openT3Thread(_ selection: WorkspaceT3ThreadSelection) {
+    func openT3Thread(
+        _ selection: WorkspaceT3ThreadSelection,
+        isRestoration: Bool = false
+    ) {
         guard !isShutDown else { return }
+        if !isRestoration {
+            cancelPendingRestoration()
+            cancelPendingSessionOpens()
+        }
         if activeT3ThreadSelection == selection, t3ThreadWebViewModel?.selection == selection {
             return
         }
@@ -17250,13 +17293,14 @@ extension WorkspaceSceneModel {
         t3ThreadWebViewModel = nil
 
         activeT3ThreadSelection = selection
-        if let thread = snapshot.host(id: selection.hostID)?.t3Threads.first(
-            where: { $0.matches(selection) }
-        ), let threadURL = thread.threadURL {
+        if let host = snapshot.host(id: selection.hostID),
+           let commandHost = CommandHostResolver.resolve(host),
+           let thread = host.t3Threads.first(where: { $0.matches(selection) }) {
+            let hostKey = host.configKey.isEmpty ? host.id.uuidString : host.configKey
             t3ThreadWebViewModel = T3ThreadWebViewModel(
                 selection: selection,
-                threadURL: threadURL,
-                serverOrigin: thread.serverOrigin,
+                hostKey: hostKey,
+                commandHost: commandHost,
                 title: thread.title
             )
         }
@@ -17283,8 +17327,8 @@ extension WorkspaceSceneModel {
         if let model = t3ThreadWebViewModel, model.selection == thread {
             return AnyView(T3ThreadWebView(model: model))
         }
-        guard let summary = host.t3Threads.first(where: { $0.matches(thread) }),
-              let threadURL = summary.threadURL
+        guard let commandHost = CommandHostResolver.resolve(host),
+              let summary = host.t3Threads.first(where: { $0.matches(thread) })
         else {
             return AnyView(
                 ContentUnavailableView(
@@ -17293,10 +17337,11 @@ extension WorkspaceSceneModel {
                 )
             )
         }
+        let hostKey = host.configKey.isEmpty ? host.id.uuidString : host.configKey
         let model = T3ThreadWebViewModel(
             selection: thread,
-            threadURL: threadURL,
-            serverOrigin: summary.serverOrigin,
+            hostKey: hostKey,
+            commandHost: commandHost,
             title: summary.title
         )
         t3ThreadWebViewModel = model

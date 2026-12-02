@@ -67,11 +67,29 @@ public struct T3ThreadSummary: Codable, Equatable, Hashable, Sendable {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    /// Direct URL for this thread on its T3 Code server.
+    /// Direct URL for this thread on a given loopback server origin.
+    public func threadURL(forOrigin origin: URL) -> URL? {
+        Self.threadURL(
+            origin: origin,
+            environmentID: environmentID,
+            threadID: threadID
+        )
+    }
+
+    /// Direct URL for this thread on its last observed server origin.
     public var threadURL: URL? {
-        guard var components = URLComponents(string: serverOrigin),
-              let encodedEnvironment = Self.percentEncodePathSegment(environmentID),
-              let encodedThread = Self.percentEncodePathSegment(threadID)
+        guard let origin = URL(string: serverOrigin) else { return nil }
+        return threadURL(forOrigin: origin)
+    }
+
+    public static func threadURL(
+        origin: URL,
+        environmentID: String,
+        threadID: String
+    ) -> URL? {
+        guard var components = URLComponents(url: origin, resolvingAgainstBaseURL: false),
+              let encodedEnvironment = percentEncodePathSegment(environmentID),
+              let encodedThread = percentEncodePathSegment(threadID)
         else {
             return nil
         }
