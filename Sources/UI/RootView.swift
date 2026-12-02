@@ -841,6 +841,9 @@ public struct RootView: View {
             },
             onOpenT3ThreadWithSummary: { thread, summary in
                 sessionNavigationRevision &+= 1
+                peerTakeoverNavigationSelection = WorkspaceSelection(
+                    selectedHostID: thread.hostID
+                )
                 hideTmuxSession()
                 deactivateHerdrSession()
                 handlers.cancelPendingZellijPresentation?()
@@ -2212,7 +2215,7 @@ public struct RootView: View {
            let activeT3Thread,
            let host = snapshot.host(id: activeT3Thread.hostID),
            let view = content.t3ThreadContentBuilder?(host, activeT3Thread) {
-            view
+            view.id(activeT3Thread)
         } else if activeTmuxSession == nil,
                   activeHerdrSession == nil,
                   activeZellijSession == nil,

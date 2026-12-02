@@ -19,10 +19,19 @@ final class T3CodeWatchlistStore: @unchecked Sendable {
 
     private let fileURL: URL
     private let lock = NSLock()
+    private let persistenceQueue = DispatchQueue(
+        label: "com.ghosthub.t3-watchlist-store",
+        qos: .utility
+    )
     private var cachedThreads: [WatchedT3Thread]?
 
     init(fileURL: URL = T3CodeWatchlistStore.defaultFileURL()) {
         self.fileURL = fileURL
+    }
+
+    /// Blocks until pending async disk writes finish (used by tests).
+    func flush() {
+        persistenceQueue.sync {}
     }
 
     static func defaultFileURL() -> URL {
@@ -38,7 +47,7 @@ final class T3CodeWatchlistStore: @unchecked Sendable {
 
     @discardableResult
     func watch(_ entry: WatchedT3Thread) -> [WatchedT3Thread] {
-        let updated: [WatchedT3Thread] = lock.withLock {
+        let outcome: (shouldNotify: Bool, updated: [WatchedT3Thread]) = lock.withLock {
             var current = loadUnlocked()
             if let index = current.firstIndex(where: {
                 $0.matches(
@@ -48,6 +57,13 @@ final class T3CodeWatchlistStore: @unchecked Sendable {
                 )
             }) {
                 var existing = current[index]
+                let metadataChanged = existing.title != entry.title
+                    || (entry.projectName != nil && existing.projectName != entry.projectName)
+                    || (entry.branch != nil && existing.branch != entry.branch)
+                let timestampDelta = entry.lastOpenedAt.timeIntervalSince(existing.lastOpenedAt)
+                guard metadataChanged || timestampDelta >= 60 else {
+                    return (false, current)
+                }
                 existing.title = entry.title
                 if let project = entry.projectName {
                     existing.projectName = project
@@ -57,14 +73,17 @@ final class T3CodeWatchlistStore: @unchecked Sendable {
                 }
                 existing.lastOpenedAt = max(existing.lastOpenedAt, entry.lastOpenedAt)
                 current[index] = existing
-            } else {
-                current.append(entry)
+                saveUnlocked(current)
+                return (metadataChanged, current)
             }
+            current.append(entry)
             saveUnlocked(current)
-            return current
+            return (true, current)
         }
-        postChangeNotification(updated)
-        return updated
+        if outcome.shouldNotify {
+            postChangeNotification(outcome.updated)
+        }
+        return outcome.updated
     }
 
     @discardableResult
@@ -152,6 +171,14 @@ final class T3CodeWatchlistStore: @unchecked Sendable {
 
     private func saveUnlocked(_ threads: [WatchedT3Thread]) {
         cachedThreads = threads
+        let snapshot = threads
+        let targetURL = fileURL
+        persistenceQueue.async {
+            Self.writeToDisk(snapshot, fileURL: targetURL)
+        }
+    }
+
+    private static func writeToDisk(_ threads: [WatchedT3Thread], fileURL: URL) {
         let directory = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(
             at: directory,
@@ -159,7 +186,7 @@ final class T3CodeWatchlistStore: @unchecked Sendable {
             attributes: [.posixPermissions: 0o700]
         )
         let envelope = StorageEnvelope(threads: threads)
-        guard let data = try? Self.encoder.encode(envelope) else {
+        guard let data = try? encoder.encode(envelope) else {
             return
         }
         let tempURL = directory.appendingPathComponent(

@@ -648,6 +648,7 @@ struct T3CodeInventoryTests {
             branch: "fix/ci"
         )
         store.watch(entry)
+        store.flush()
 
         let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
         let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
@@ -688,6 +689,7 @@ struct T3CodeInventoryTests {
             environmentID: "env-remote",
             threadID: "thread-99"
         )
+        reloaded.flush()
         #expect(T3CodeWatchlistStore(fileURL: fileURL).allWatched().isEmpty)
     }
 

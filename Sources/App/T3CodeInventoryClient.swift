@@ -351,6 +351,19 @@ struct T3PreparedWebViewEndpoint: Sendable {
     let origin: URL
     let dataStoreIdentifier: UUID
     let environmentID: String
+    let usedFastPath: Bool
+
+    init(
+        origin: URL,
+        dataStoreIdentifier: UUID,
+        environmentID: String,
+        usedFastPath: Bool = false
+    ) {
+        self.origin = origin
+        self.dataStoreIdentifier = dataStoreIdentifier
+        self.environmentID = environmentID
+        self.usedFastPath = usedFastPath
+    }
 }
 
 /// Builds OpenSSH multiplexing control commands (`-O forward` / `-O cancel`)
@@ -824,6 +837,7 @@ actor T3CodeHostEndpoint {
 
     private var activeTunnel: T3CodeSSHTunnel?
     private var cachedCookie: HTTPCookie?
+    private var lastCommittedWebKitCookieKey: String?
     private var cachedEnvironmentID: String?
     private var cachedLocalOrigin: URL?
     private var cachedProjectNamesByID: [String: String] = [:]
@@ -927,6 +941,29 @@ actor T3CodeHostEndpoint {
         guard Self.supports(commandHost) else {
             throw T3CodeEndpointError.unsupportedHost
         }
+        // Fast path: reuse an already-discovered local/tunneled origin,
+        // environment ID, and authenticated cookie without extra SSH or HTTP
+        // roundtrips. If loading fails or redirects to `/pair`, the webview
+        // retries with `forceRepair: true`.
+        if !forceRepair,
+           let origin = cachedLocalOrigin,
+           let environmentID = cachedEnvironmentID,
+           let cookie = cachedCookie {
+            let tunnelReady: Bool = switch commandHost {
+            case .local: true
+            case .ssh: activeTunnel != nil
+            }
+            if tunnelReady {
+                await commitCookieToWebKitIfNeeded(cookie, force: false)
+                return T3PreparedWebViewEndpoint(
+                    origin: origin,
+                    dataStoreIdentifier: dataStoreIdentifier,
+                    environmentID: environmentID,
+                    usedFastPath: true
+                )
+            }
+        }
+
         let runtime: T3CodeRuntimeState
         switch await probeRuntimeState(on: commandHost) {
         case let .running(state):
@@ -951,6 +988,8 @@ actor T3CodeHostEndpoint {
             syncToWebKit: true
         )
         _ = cookie
+        cachedLocalOrigin = localOrigin
+        cachedEnvironmentID = descriptor.environmentId
         return T3PreparedWebViewEndpoint(
             origin: localOrigin,
             dataStoreIdentifier: dataStoreIdentifier,
@@ -959,6 +998,7 @@ actor T3CodeHostEndpoint {
     }
 
     func releaseTunnel() async {
+        cachedLocalOrigin = nil
         if let tunnel = activeTunnel {
             activeTunnel = nil
             await tunnel.stop()
@@ -1221,7 +1261,16 @@ actor T3CodeHostEndpoint {
     /// Awaits WebKit's completion handler so the cookie is committed before
     /// any WKWebView starts navigating.
     private func commitCookieToWebKit(_ cookie: HTTPCookie) async {
+        await commitCookieToWebKitIfNeeded(cookie, force: true)
+    }
+
+    private func commitCookieToWebKitIfNeeded(_ cookie: HTTPCookie, force: Bool) async {
+        let key = "\(cookie.name)=\(cookie.value)"
+        if !force, lastCommittedWebKitCookieKey == key {
+            return
+        }
         await Self.commitCookieToWebKit(cookie, hostKey: hostKey)
+        lastCommittedWebKitCookieKey = key
     }
 
     @MainActor

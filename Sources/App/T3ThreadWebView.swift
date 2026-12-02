@@ -112,6 +112,8 @@ final class T3ThreadWebViewModel: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var hasStartedLoad = false
     private var hasAttemptedRepair = false
+    private var hasAttemptedLoadRecovery = false
+    private var lastLoadUsedFastPath = false
 
     init(
         selection: WorkspaceT3ThreadSelection,
@@ -150,6 +152,7 @@ final class T3ThreadWebViewModel: ObservableObject {
 
     func reload(forceRepair: Bool = false) {
         hasAttemptedRepair = forceRepair
+        hasAttemptedLoadRecovery = forceRepair
         startLoad(forceRepair: forceRepair)
     }
 
@@ -215,6 +218,7 @@ final class T3ThreadWebViewModel: ObservableObject {
                     return
                 }
                 loadedOrigin = endpoint.origin
+                lastLoadUsedFastPath = endpoint.usedFastPath
                 coordinator?.updateServerOrigin(endpoint.origin)
                 view.load(URLRequest(url: targetURL))
             } catch {
@@ -244,10 +248,17 @@ final class T3ThreadWebViewModel: ObservableObject {
         let coordinator = NavigationCoordinator(
             onFinish: { [weak self] in
                 self?.hasAttemptedRepair = false
+                self?.hasAttemptedLoadRecovery = false
                 self?.loadState = .ready
             },
             onFail: { [weak self] message in
-                self?.loadState = .failed(message)
+                guard let self else { return }
+                if lastLoadUsedFastPath, !hasAttemptedLoadRecovery, loadTask == nil {
+                    hasAttemptedLoadRecovery = true
+                    startLoad(forceRepair: true)
+                    return
+                }
+                loadState = .failed(message)
             },
             onPairingRequired: { [weak self] in
                 self?.handlePairingRedirect()
@@ -444,6 +455,9 @@ private struct T3ThreadWebViewContainer: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         if webView.superview !== nsView {
+            for subview in nsView.subviews where subview !== webView {
+                subview.removeFromSuperview()
+            }
             attach(webView, to: nsView)
         }
     }
@@ -492,6 +506,9 @@ struct T3ThreadWebView: View {
             }
         }
         .onAppear {
+            model.ensureLoaded()
+        }
+        .task(id: model.selection) {
             model.ensureLoaded()
         }
     }

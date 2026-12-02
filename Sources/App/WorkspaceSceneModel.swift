@@ -470,6 +470,10 @@ final class WorkspaceSceneModel: ObservableObject {
     @Published private(set) var activeBackendTerminalSelection: WorkspaceBackendTerminalSelection?
     @Published private(set) var activeT3ThreadSelection: WorkspaceT3ThreadSelection?
     private var t3ThreadWebViewModel: T3ThreadWebViewModel?
+    private var retainedT3ThreadWebViewModels:
+        [WorkspaceT3ThreadSelection: T3ThreadWebViewModel] = [:]
+    private var retainedT3ThreadOrder: [WorkspaceT3ThreadSelection] = []
+    private static let maxRetainedT3ThreadWebViews = 8
     @Published private(set) var activeBackendTerminalRecoveryState:
         NativeSessionRecoveryState?
     private var activeBackendTerminalHandle: BorrowedBackendTerminalHandle?
@@ -2990,8 +2994,12 @@ final class WorkspaceSceneModel: ObservableObject {
         activeBackendTerminalSelection = nil
         activeBackendTerminalHandle = nil
         activeT3ThreadSelection = nil
-        t3ThreadWebViewModel?.shutdown()
         t3ThreadWebViewModel = nil
+        for model in retainedT3ThreadWebViewModels.values {
+            model.shutdown()
+        }
+        retainedT3ThreadWebViewModels.removeAll()
+        retainedT3ThreadOrder.removeAll()
         rexWindowLaunchTask?.cancel()
         rexWindowLaunchTask = nil
         let rexWindow = activeRexWindow
@@ -17392,13 +17400,15 @@ extension WorkspaceSceneModel {
                 forHostKey: resolvedT3HostKey(for: hostID),
                 from: threads
             )
-            // If an active remote T3 thread webview is open and this host's SSH
-            // tunnel reconnected on a new loopback port, reload it seamlessly.
-            if let active = activeT3ThreadSelection,
-               active.hostID == hostID,
-               let originString = threads.first?.serverOrigin,
+            // If any retained remote T3 thread webviews are open on this host
+            // and its SSH tunnel reconnected on a new loopback port, reload
+            // them seamlessly.
+            if let originString = threads.first?.serverOrigin,
                let newOrigin = URL(string: originString) {
-                t3ThreadWebViewModel?.reconcileServerOrigin(newOrigin)
+                for (selection, model) in retainedT3ThreadWebViewModels
+                    where selection.hostID == hostID {
+                    model.reconcileServerOrigin(newOrigin)
+                }
             }
         case .unavailable:
             t3CatalogByHost[hostID] = []
@@ -17453,6 +17463,13 @@ extension WorkspaceSceneModel {
     ) -> T3ThreadSummary? {
         let hostKey = resolvedT3HostKey(for: selection.hostID)
         let resolved = fallbackSummary ?? resolveT3Summary(for: selection)
+        let alreadyWatched = watchedT3Threads.contains {
+            $0.matches(
+                hostKey: hostKey,
+                environmentID: selection.environmentID,
+                threadID: selection.threadID
+            )
+        }
         let entry = WatchedT3Thread(
             hostKey: hostKey,
             environmentID: selection.environmentID,
@@ -17463,12 +17480,46 @@ extension WorkspaceSceneModel {
             lastOpenedAt: Date()
         )
         watchedT3Threads = t3WatchlistStore.watch(entry)
-        rebuildWatchedT3ThreadsByHost()
-        applyRuntimeInventoryOverlayIfNeeded(hostID: selection.hostID)
+        if !alreadyWatched {
+            rebuildWatchedT3ThreadsByHost()
+            applyRuntimeInventoryOverlayIfNeeded(hostID: selection.hostID)
+        }
         return resolved ?? entry.sidebarSummary(
             liveMatch: nil,
             hostIsOnline: t3AvailableHostIDs.contains(selection.hostID)
         )
+    }
+
+    private func retainT3ThreadWebViewModel(
+        _ model: T3ThreadWebViewModel,
+        for selection: WorkspaceT3ThreadSelection
+    ) {
+        retainedT3ThreadWebViewModels[selection] = model
+        retainedT3ThreadOrder.removeAll { $0 == selection }
+        retainedT3ThreadOrder.append(selection)
+        while retainedT3ThreadOrder.count > Self.maxRetainedT3ThreadWebViews {
+            guard let oldest = retainedT3ThreadOrder.first,
+                  oldest != activeT3ThreadSelection
+            else {
+                break
+            }
+            retainedT3ThreadOrder.removeFirst()
+            if let evicted = retainedT3ThreadWebViewModels.removeValue(forKey: oldest) {
+                evicted.shutdown()
+            }
+        }
+    }
+
+    private func disposeRetainedT3ThreadWebViewModel(
+        for selection: WorkspaceT3ThreadSelection
+    ) {
+        retainedT3ThreadOrder.removeAll { $0 == selection }
+        if let existing = retainedT3ThreadWebViewModels.removeValue(forKey: selection) {
+            existing.shutdown()
+        }
+        if t3ThreadWebViewModel?.selection == selection {
+            t3ThreadWebViewModel = nil
+        }
     }
 
     func openT3Thread(
@@ -17489,6 +17540,7 @@ extension WorkspaceSceneModel {
             self.selection = WorkspaceSelection(selectedHostID: selection.hostID)
         }
         if activeT3ThreadSelection == selection, t3ThreadWebViewModel?.selection == selection {
+            t3ThreadWebViewModel?.ensureLoaded()
             return
         }
         if let activeTmux = activeBorrowedTmuxSelection {
@@ -17503,19 +17555,29 @@ extension WorkspaceSceneModel {
         if let activeBackend = activeBackendTerminalSelection {
             closeBackendTerminal(activeBackend)
         }
-        t3ThreadWebViewModel?.shutdown()
-        t3ThreadWebViewModel = nil
 
         activeT3ThreadSelection = selection
+        if let retained = retainedT3ThreadWebViewModels[selection] {
+            retainT3ThreadWebViewModel(retained, for: selection)
+            t3ThreadWebViewModel = retained
+            retained.ensureLoaded()
+            return
+        }
+
         if let host = snapshot.host(id: selection.hostID),
            let commandHost = CommandHostResolver.resolve(host) {
             let hostKey = resolvedT3HostKey(for: selection.hostID)
-            t3ThreadWebViewModel = T3ThreadWebViewModel(
+            let model = T3ThreadWebViewModel(
                 selection: selection,
                 hostKey: hostKey,
                 commandHost: commandHost,
                 title: resolvedSummary?.title ?? selection.threadID
             )
+            retainT3ThreadWebViewModel(model, for: selection)
+            t3ThreadWebViewModel = model
+            model.ensureLoaded()
+        } else {
+            t3ThreadWebViewModel = nil
         }
     }
 
@@ -17558,6 +17620,8 @@ extension WorkspaceSceneModel {
 
         if closeActiveView, activeT3ThreadSelection == selection {
             closeT3Thread(selection)
+        } else {
+            disposeRetainedT3ThreadWebViewModel(for: selection)
         }
     }
 
@@ -17570,14 +17634,15 @@ extension WorkspaceSceneModel {
     func closeT3Thread(_ selection: WorkspaceT3ThreadSelection) {
         guard activeT3ThreadSelection == selection else { return }
         activeT3ThreadSelection = nil
-        t3ThreadWebViewModel?.shutdown()
-        t3ThreadWebViewModel = nil
+        disposeRetainedT3ThreadWebViewModel(for: selection)
     }
 
+    /// Hides the active T3 thread when switching to another session while
+    /// keeping its WKWebView warm in the per-scene cache for instant switching
+    /// back (preserving scroll position and unsent drafts).
     private func closeActiveT3Thread() {
-        if let active = activeT3ThreadSelection {
-            closeT3Thread(active)
-        }
+        activeT3ThreadSelection = nil
+        t3ThreadWebViewModel = nil
     }
 
     func t3ThreadView(
@@ -17587,6 +17652,11 @@ extension WorkspaceSceneModel {
         guard activeT3ThreadSelection == thread else { return nil }
         if let model = t3ThreadWebViewModel, model.selection == thread {
             return AnyView(T3ThreadWebView(model: model))
+        }
+        if let retained = retainedT3ThreadWebViewModels[thread] {
+            t3ThreadWebViewModel = retained
+            retained.ensureLoaded()
+            return AnyView(T3ThreadWebView(model: retained))
         }
         guard let commandHost = CommandHostResolver.resolve(host) else {
             return AnyView(
@@ -17604,7 +17674,9 @@ extension WorkspaceSceneModel {
             commandHost: commandHost,
             title: summary?.title ?? thread.threadID
         )
+        retainT3ThreadWebViewModel(model, for: thread)
         t3ThreadWebViewModel = model
+        model.ensureLoaded()
         return AnyView(T3ThreadWebView(model: model))
     }
 }
