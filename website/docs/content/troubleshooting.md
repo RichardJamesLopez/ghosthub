@@ -121,8 +121,7 @@ Session…** and confirm.
   T3 Code Desktop launches remote SSH servers as `managed` and stops them when
   quitting cleanly while online. Install T3 Code's background service
   (`t3 service install`) on each host you want to keep running independently of
-  T3 Code Desktop and across reboots. See
-  [T3 Code threads](sessions.md#t3-code-threads).
+  T3 Code Desktop and across reboots. See [T3 Code](t3-code.md).
 
 ## Reconnect needs attention
 

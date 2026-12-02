@@ -38,7 +38,7 @@ Ghosthub stores its app state (database, caches, and update metadata) under:
 ~/.ghosthub/
 ```
 
-When you use [T3 Code threads](sessions.md#t3-code-threads) on macOS, Ghosthub
+When you use [T3 Code](t3-code.md) on macOS, Ghosthub
 also stores per-host T3 browser session cookies (`~/.ghosthub/t3-sessions.json`)
 and your watched thread list (`~/.ghosthub/t3-watchlist.json`) with `0600`
 permissions, and keeps each host's WebKit data store isolated by host key.

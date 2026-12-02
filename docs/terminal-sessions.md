@@ -281,6 +281,25 @@ independent T3 Code backend (one `T3CodeHostEndpoint` per durable `hostKey`).
   menu, or ++shift+cmd+delete++) updates only Ghosthub's watchlist (disposing
   the host's warm `WKWebView` only when no watched threads remain on that host)
   and never settles, archives, or deletes threads in T3 Code.
+- **Appearance injection and live sync:** Because SSH-tunneled T3 hosts bind a
+  fresh ephemeral `http://127.0.0.1:<port>` origin on reconnect (resetting
+  origin-scoped `localStorage`), Ghosthub resolves allowlisted T3 appearance
+  keys centrally (`T3DesktopClientSettingsReader` reading local
+  `~/.t3/userdata/client-settings.json`, optionally overridden by
+  `SettingsStore.t3AppearancePreferences` under **Settings → Appearance → T3
+  Code**). `T3ThreadWebViewModel` injects `t3code:client-settings:v1` and
+  `t3code:theme-appearance-mode` at `.atDocumentStart` and live-applies setting
+  changes across open warm `WKWebView`s via `localStorage` + `StorageEvent`
+  dispatch without reloading the SPA.
+- **Key-equivalent routing (`T3ThreadWKWebView`):** Subclasses `WKWebView` and
+  overrides `performKeyEquivalent(with:)` using `T3WebViewKeyRoutingPolicy`
+  (mirroring `TerminalApplicationShortcut` for terminals) so Ghosthub's
+  menu-owned shortcuts (`toggleSidebar`, `commandPalette`, respecting custom
+  rebindings) and non-editing fixed window/tab shortcuts (`Cmd-N`, `Cmd-T`,
+  `Cmd-W`, `Cmd-,`, `Cmd-Shift-[/]`, `Cmd-1..9`, etc.) yield back to AppKit's
+  main menu instead of being consumed by T3 Code's JavaScript keydown handlers,
+  while standard editing (`Cmd-C/V/X/A/Z`) and T3-native shortcuts (`Cmd-D`,
+  `Cmd-J`, `Cmd-K`, `Cmd-F`, `Cmd-Enter`) stay inside the webview.
 
 ## Native Herdr attachment
 

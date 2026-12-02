@@ -1095,6 +1095,7 @@ final class WorkspaceSceneModel: ObservableObject {
     private var configuredExeHostsCancellable: AnyCancellable?
     private var terminalColorsCancellable: AnyCancellable?
     private var sessionPreviewModeCancellable: AnyCancellable?
+    private var t3AppearanceCancellable: AnyCancellable?
     private var deferredTmuxPresentationTasks: [UUID: Task<Void, Never>] = [:]
     private var drainingDeferredTmuxPresentationTasks:
         [UUID: Task<Void, Never>] = [:]
@@ -2235,6 +2236,18 @@ final class WorkspaceSceneModel: ObservableObject {
                 .sink { [weak self] mode in
                     self?.sessionPreviewModeDidChange(mode)
                 }
+            t3AppearanceCancellable = Publishers.CombineLatest(
+                SettingsStore.shared.$t3AppearancePreferences,
+                SettingsStore.shared.$interfaceAppearance
+            )
+            .dropFirst()
+            .sink { [weak self] _, _ in
+                guard let self, !self.isShutDown else { return }
+                let payload = SettingsStore.shared.resolvedT3AppearancePayload
+                for model in retainedT3WebViewModelsByHostKey.values {
+                    model.applyAppearance(payload)
+                }
+            }
             configuredSSHHostsCancellable = sshHostsPublisher.sink {
                 [weak self] hosts in
                 guard let self, !self.hasOverrideSnapshot else { return }
@@ -2284,6 +2297,7 @@ final class WorkspaceSceneModel: ObservableObject {
         configuredExeHostsCancellable?.cancel()
         terminalColorsCancellable?.cancel()
         sessionPreviewModeCancellable?.cancel()
+        t3AppearanceCancellable?.cancel()
         workspaceInventoryCancellable?.cancel()
         scheduledInventoryRefreshCancellable?.cancel()
         let workspaceInventoryStore = workspaceInventoryStore

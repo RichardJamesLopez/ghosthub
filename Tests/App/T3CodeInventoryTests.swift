@@ -1,4 +1,7 @@
+import AppKit
 import Foundation
+import GhosthubSettings
+import GhosthubTerminalSupport
 import GhosthubTransport
 import GhosthubUI
 import GhosthubWorkspace
@@ -986,6 +989,204 @@ struct T3CodeInventoryTests {
         #expect(model.webView?.url?.path == "/env-1/thread-b")
         #expect(prepareCounter.count == 1)
         #expect(server.totalRequests == 1)
+    }
+
+    @Test(
+        "Seeds T3 appearance at document start and live-updates open webviews without SPA reload"
+    )
+    @MainActor
+    func injectsAndLiveUpdatesT3AppearanceWithoutSPAReload() async throws {
+        let server = try LocalSPATestServer(redirectFirstRequestToPair: false)
+        defer { server.stop() }
+
+        let initialPayload = T3ResolvedAppearancePayload(
+            appearanceMode: "dark",
+            clientSettingsPatchJSON: #"{"chatWidth":"full","fontSizeInterface":15}"#
+        )
+        let selection = WorkspaceT3ThreadSelection(
+            hostID: UUID(),
+            environmentID: "env-1",
+            threadID: "thread-appearance"
+        )
+        let model = T3ThreadWebViewModel(
+            selection: selection,
+            hostKey: "appearance-test-\(UUID().uuidString)",
+            title: "Appearance Thread",
+            appearancePayloadProvider: { initialPayload }
+        ) { _ in
+            T3PreparedWebViewEndpoint(
+                origin: server.origin,
+                dataStoreIdentifier: T3CodeHostDataStoreIdentifier
+                    .uuid(forHostKey: "appearance-test"),
+                environmentID: "env-1"
+            )
+        }
+        defer { model.shutdown() }
+
+        model.ensureLoaded()
+        let readyDeadline = Date().addingTimeInterval(4.0)
+        while Date() < readyDeadline, model.loadState != .ready {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(model.loadState == .ready)
+        let webView = try #require(model.webView)
+
+        let initialState = try await webView.evaluateJavaScript(
+            """
+            (() => {
+              const s = JSON.parse(localStorage.getItem("t3code:client-settings:v1") || "{}");
+              window.__ghosthubStorageKeys = [];
+              window.addEventListener("storage", (e) => {
+                window.__ghosthubStorageKeys.push(e.key);
+              });
+              // Preserve an unrelated key inside client-settings to prove merge semantics.
+              localStorage.setItem("t3code:client-settings:v1", JSON.stringify({ ...s, customKeep: "yes" }));
+              return {
+                chatWidth: s.chatWidth,
+                fontSizeInterface: s.fontSizeInterface,
+                mode: localStorage.getItem("t3code:theme-appearance-mode"),
+                followSystem: localStorage.getItem("t3code:theme-follow-system")
+              };
+            })();
+            """
+        ) as? [String: Any]
+        #expect(initialState?["chatWidth"] as? String == "full")
+        #expect(initialState?["fontSizeInterface"] as? Int == 15)
+        #expect(initialState?["mode"] as? String == "dark")
+        #expect(initialState?["followSystem"] as? String == "false")
+
+        let updatedPayload = T3ResolvedAppearancePayload(
+            appearanceMode: "light",
+            clientSettingsPatchJSON: #"{"chatWidth":"wide","fontSizeInterface":17}"#
+        )
+        model.applyAppearance(updatedPayload)
+        try await Task.sleep(for: .milliseconds(80))
+
+        let updatedState = try await webView.evaluateJavaScript(
+            """
+            (() => {
+              const s = JSON.parse(localStorage.getItem("t3code:client-settings:v1") || "{}");
+              return {
+                chatWidth: s.chatWidth,
+                fontSizeInterface: s.fontSizeInterface,
+                customKeep: s.customKeep,
+                mode: localStorage.getItem("t3code:theme-appearance-mode"),
+                events: window.__ghosthubStorageKeys
+              };
+            })();
+            """
+        ) as? [String: Any]
+        #expect(updatedState?["chatWidth"] as? String == "wide")
+        #expect(updatedState?["fontSizeInterface"] as? Int == 17)
+        #expect(updatedState?["customKeep"] as? String == "yes")
+        #expect(updatedState?["mode"] as? String == "light")
+        let events = try #require(updatedState?["events"] as? [String])
+        #expect(events.contains("t3code:client-settings:v1"))
+        #expect(events.contains("t3code:theme-appearance-mode"))
+        #expect(server.totalRequests == 1)
+    }
+
+    @Test(
+        "Reserves Ghosthub app/window/sidebar shortcuts in T3 webview while keeping editing and T3-native shortcuts"
+    )
+    @MainActor
+    func routesGhosthubShortcutsPastT3WebView() throws {
+        let defaults = ApplicationShortcutCatalog.compiledDefaults
+
+        // Ghosthub window, tab, sidebar, and Command Palette shortcuts must yield to AppKit.
+        #expect(T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "b", keyCode: 11, shortcuts: defaults
+        ))
+        #expect(T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "n", keyCode: 45, shortcuts: defaults
+        ))
+        #expect(T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "t", keyCode: 17, shortcuts: defaults
+        ))
+        #expect(T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "w", keyCode: 13, shortcuts: defaults
+        ))
+        #expect(T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: ",", keyCode: 43, shortcuts: defaults
+        ))
+        #expect(T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command, .shift], chars: "p", keyCode: 35, shortcuts: defaults
+        ))
+        #expect(T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "1", keyCode: 18, shortcuts: defaults
+        ))
+
+        // Text editing and T3-native shortcuts must stay inside T3 Code.
+        #expect(!T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "c", keyCode: 8, shortcuts: defaults
+        ))
+        #expect(!T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "v", keyCode: 9, shortcuts: defaults
+        ))
+        #expect(!T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "z", keyCode: 6, shortcuts: defaults
+        ))
+        #expect(!T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "a", keyCode: 0, shortcuts: defaults
+        ))
+        #expect(!T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "d", keyCode: 2, shortcuts: defaults
+        ))
+        #expect(!T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "j", keyCode: 38, shortcuts: defaults
+        ))
+        #expect(!T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "k", keyCode: 40, shortcuts: defaults
+        ))
+        #expect(!T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "f", keyCode: 3, shortcuts: defaults
+        ))
+
+        // Rebinding Toggle Sidebar releases Cmd-B to T3 and reserves the new shortcut.
+        let customBinding = try ApplicationKeyBinding(parsing: "cmd+opt+b")
+        let rebound = try ApplicationShortcutCatalog.resolve(
+            overrides: [.toggleSidebar: .binding(customBinding)]
+        )
+        #expect(!T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command], chars: "b", keyCode: 11, shortcuts: rebound
+        ))
+        #expect(T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: [.command, .option], chars: "b", keyCode: 11, shortcuts: rebound
+        ))
+
+        // Verify the WKWebView subclass actually returns false from performKeyEquivalent for Cmd-B
+        // and Cmd-N.
+        let webView = T3ThreadWKWebView(
+            frame: .zero,
+            configuration: WKWebViewConfiguration(),
+            shortcutsProvider: { defaults }
+        )
+        let cmdB = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "b",
+            charactersIgnoringModifiers: "b",
+            isARepeat: false,
+            keyCode: 11
+        ))
+        let cmdN = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "n",
+            charactersIgnoringModifiers: "n",
+            isARepeat: false,
+            keyCode: 45
+        ))
+        #expect(webView.performKeyEquivalent(with: cmdB) == false)
+        #expect(webView.performKeyEquivalent(with: cmdN) == false)
     }
 }
 

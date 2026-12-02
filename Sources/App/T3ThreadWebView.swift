@@ -1,5 +1,7 @@
 import AppKit
 import Foundation
+import GhosthubSettings
+import GhosthubTerminalSupport
 import GhosthubTransport
 import GhosthubWorkspace
 import SwiftUI
@@ -85,6 +87,87 @@ enum T3ThreadNavigationPolicy {
     }
 }
 
+/// Decides which key equivalents Ghosthub owns so an embedded T3 Code webview
+/// cannot steal Ghosthub window, tab, sidebar, or Command Palette shortcuts,
+/// while keeping text editing and T3-native shortcuts inside the webview.
+enum T3WebViewKeyRoutingPolicy {
+    private static let textEditingFixedBindings: Set<ApplicationKeyBinding> = Set(
+        ["cmd+z", "cmd+shift+z", "cmd+x", "cmd+c", "cmd+v", "cmd+a"]
+            .map { try! ApplicationKeyBinding(parsing: $0) }
+    )
+
+    private static let reservedFixedBindings: Set<ApplicationKeyBinding> = Set(
+        (ApplicationShortcutCatalog.fixedShortcuts
+            + ApplicationShortcutCatalog.nativeTabFallbackShortcuts)
+            .map(\.binding)
+            .filter { !textEditingFixedBindings.contains($0) }
+    )
+
+    static func isReservedForGhosthub(
+        flags: NSEvent.ModifierFlags,
+        chars: String?,
+        keyCode: UInt16,
+        shortcuts: ResolvedApplicationShortcuts
+    ) -> Bool {
+        guard let binding = ApplicationKeyBinding(
+            appKitModifierFlags: flags,
+            charactersIgnoringModifiers: chars,
+            keyCode: keyCode
+        ) else {
+            return false
+        }
+
+        if reservedFixedBindings.contains(binding) {
+            return true
+        }
+
+        if let action = shortcuts.action(for: binding),
+           ApplicationShortcutMenuModel.menuOwnedActions.contains(action) {
+            return true
+        }
+
+        return false
+    }
+}
+
+/// WKWebView subclass that yields Ghosthub's menu-owned and fixed app/window
+/// key equivalents back to AppKit so `NSApp.mainMenu` and native tab shortcuts
+/// always win over T3 Code's JavaScript keydown handlers.
+final class T3ThreadWKWebView: WKWebView {
+    private let shortcutsProvider: @MainActor () -> ResolvedApplicationShortcuts
+
+    init(
+        frame: CGRect,
+        configuration: WKWebViewConfiguration,
+        shortcutsProvider: @escaping @MainActor () -> ResolvedApplicationShortcuts = {
+            SettingsStore.shared.shortcutPreferences.resolved
+        }
+    ) {
+        self.shortcutsProvider = shortcutsProvider
+        super.init(frame: frame, configuration: configuration)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown else {
+            return super.performKeyEquivalent(with: event)
+        }
+        if T3WebViewKeyRoutingPolicy.isReservedForGhosthub(
+            flags: event.modifierFlags.intersection(.deviceIndependentFlagsMask),
+            chars: event.charactersIgnoringModifiers?.lowercased(),
+            keyCode: event.keyCode,
+            shortcuts: shortcutsProvider()
+        ) {
+            return false
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
 /// Hosts a single pinned T3 Code thread inside an isolated WKWebView backed by
 /// that host's dedicated persistent WebKit data store.
 @MainActor
@@ -97,6 +180,7 @@ final class T3ThreadWebViewModel: ObservableObject {
 
     typealias EndpointPreparer = @Sendable (_ forceRepair: Bool) async throws
         -> T3PreparedWebViewEndpoint
+    typealias AppearancePayloadProvider = @MainActor () -> T3ResolvedAppearancePayload
 
     @Published private(set) var loadState: LoadState = .loading
     @Published private(set) var selection: WorkspaceT3ThreadSelection
@@ -105,6 +189,7 @@ final class T3ThreadWebViewModel: ObservableObject {
     let hostKey: String
 
     private let prepareEndpoint: EndpointPreparer
+    private let appearancePayloadProvider: AppearancePayloadProvider
 
     private(set) var webView: WKWebView?
     private(set) var loadedOrigin: URL?
@@ -119,11 +204,15 @@ final class T3ThreadWebViewModel: ObservableObject {
         selection: WorkspaceT3ThreadSelection,
         hostKey: String,
         commandHost: CommandHost,
-        title: String
+        title: String,
+        appearancePayloadProvider: @escaping AppearancePayloadProvider = {
+            SettingsStore.shared.resolvedT3AppearancePayload
+        }
     ) {
         self.selection = selection
         self.hostKey = hostKey
         self.title = title
+        self.appearancePayloadProvider = appearancePayloadProvider
         prepareEndpoint = { forceRepair in
             try await T3CodeHostEndpointManager.shared.prepareWebViewLoad(
                 hostKey: hostKey,
@@ -137,11 +226,18 @@ final class T3ThreadWebViewModel: ObservableObject {
         selection: WorkspaceT3ThreadSelection,
         hostKey: String,
         title: String,
+        appearancePayloadProvider: @escaping AppearancePayloadProvider = {
+            T3DesktopClientSettingsReader.resolvedPayload(
+                preferences: T3AppearancePreferences(),
+                interfaceAppearance: .system
+            )
+        },
         prepareEndpoint: @escaping EndpointPreparer
     ) {
         self.selection = selection
         self.hostKey = hostKey
         self.title = title
+        self.appearancePayloadProvider = appearancePayloadProvider
         self.prepareEndpoint = prepareEndpoint
     }
 
@@ -217,7 +313,34 @@ final class T3ThreadWebViewModel: ObservableObject {
     func reload(forceRepair: Bool = false) {
         hasAttemptedRepair = forceRepair
         hasAttemptedLoadRecovery = forceRepair
+        if let webView {
+            installUserScripts(
+                on: webView.configuration.userContentController,
+                appearancePayload: appearancePayloadProvider()
+            )
+        }
         startLoad(forceRepair: forceRepair)
+    }
+
+    /// Updates the document-start scripts and live-applies T3 appearance
+    /// settings to the active webview without reloading the SPA.
+    func applyAppearance(_ payload: T3ResolvedAppearancePayload) {
+        guard let webView else { return }
+        installUserScripts(
+            on: webView.configuration.userContentController,
+            appearancePayload: payload
+        )
+        guard loadState == .ready,
+              let scheme = webView.url?.scheme?.lowercased(),
+              scheme == "http" || scheme == "https"
+        else {
+            return
+        }
+        let script = Self.appearanceApplyScript(
+            for: payload,
+            dispatchStorageEvents: true
+        )
+        webView.evaluateJavaScript(script) { _, _ in }
     }
 
     /// Automatically reloads the webview when a remote host's SSH tunnel
@@ -304,9 +427,12 @@ final class T3ThreadWebViewModel: ObservableObject {
         // browser windows, while click-triggered `window.open` (such as PR
         // links in T3 Code) still reaches `createWebViewWith`.
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
-        configuration.userContentController.addUserScript(Self.pinnedThreadUserScript())
+        installUserScripts(
+            on: configuration.userContentController,
+            appearancePayload: appearancePayloadProvider()
+        )
 
-        let view = WKWebView(frame: .zero, configuration: configuration)
+        let view = T3ThreadWKWebView(frame: .zero, configuration: configuration)
         view.allowsMagnification = true
 
         let coordinator = NavigationCoordinator(
@@ -345,6 +471,80 @@ final class T3ThreadWebViewModel: ObservableObject {
         }
         hasAttemptedRepair = true
         startLoad(forceRepair: true)
+    }
+
+    private func installUserScripts(
+        on controller: WKUserContentController,
+        appearancePayload: T3ResolvedAppearancePayload
+    ) {
+        controller.removeAllUserScripts()
+        controller.addUserScript(Self.pinnedThreadUserScript())
+        controller.addUserScript(
+            WKUserScript(
+                source: Self.appearanceApplyScript(
+                    for: appearancePayload,
+                    dispatchStorageEvents: false
+                ),
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: true
+            )
+        )
+    }
+
+    static func appearanceApplyScript(
+        for payload: T3ResolvedAppearancePayload,
+        dispatchStorageEvents: Bool
+    ) -> String {
+        let modeJSON: String
+        if let data = try? JSONEncoder().encode(payload.appearanceMode),
+           let encoded = String(data: data, encoding: .utf8) {
+            modeJSON = encoded
+        } else {
+            modeJSON = "\"system\""
+        }
+        let dispatchLiteral = dispatchStorageEvents ? "true" : "false"
+        return """
+        (() => {
+          try {
+            const patch = \(payload.clientSettingsPatchJSON);
+            const mode = \(modeJSON);
+            const settingsKey = "t3code:client-settings:v1";
+            let current = {};
+            try {
+              const raw = window.localStorage.getItem(settingsKey);
+              if (raw) {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                  current = parsed;
+                }
+              }
+            } catch {}
+            const nextSettings = JSON.stringify({ ...current, ...patch });
+            window.localStorage.setItem(settingsKey, nextSettings);
+
+            const modeKey = "t3code:theme-appearance-mode";
+            const followKey = "t3code:theme-follow-system";
+            const themeKey = "t3code:theme";
+            window.localStorage.setItem(modeKey, mode);
+            window.localStorage.setItem(followKey, mode === "system" ? "true" : "false");
+            const existingTheme = window.localStorage.getItem(themeKey);
+            if (!existingTheme || existingTheme === "system" || existingTheme === "light" || existingTheme === "dark") {
+              window.localStorage.setItem(themeKey, mode);
+            }
+
+            if (\(dispatchLiteral)) {
+              window.dispatchEvent(new StorageEvent("storage", {
+                key: settingsKey,
+                newValue: nextSettings
+              }));
+              window.dispatchEvent(new StorageEvent("storage", {
+                key: modeKey,
+                newValue: mode
+              }));
+            }
+          } catch {}
+        })();
+        """
     }
 
     /// Keeps T3 Code's left sidebar collapsed and hides only its sidebar chrome
