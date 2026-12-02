@@ -177,6 +177,7 @@ enum T3CodeRuntimeProbe {
 }
 
 enum T3CodeShellParser {
+    static let supportedProtocolVersion = 2
     static let defaultRecentSettledLimit = 8
 
     /// Non-terminal `OrchestrationV2RunStatus` values from T3 Code contracts.
@@ -351,54 +352,111 @@ struct T3PreparedWebViewEndpoint: Sendable {
     let environmentID: String
 }
 
+/// Builds OpenSSH multiplexing control commands (`-O forward` / `-O cancel`)
+/// against a kwt-leased ControlMaster socket.
+enum T3CodeSSHTunnelCommand {
+    static func controlSocket(in leaseArguments: [String]) -> String? {
+        var index = 0
+        while index + 1 < leaseArguments.count {
+            if leaseArguments[index] == "-S" {
+                let value = leaseArguments[index + 1]
+                return value.isEmpty ? nil : value
+            }
+            index += 2
+        }
+        return nil
+    }
+
+    static func forwardArguments(
+        controlSocket: String,
+        host: SSHHostInfo,
+        localPort: Int,
+        remotePort: Int
+    ) -> [String] {
+        controlArguments(
+            command: "forward",
+            controlSocket: controlSocket,
+            host: host,
+            localPort: localPort,
+            remotePort: remotePort
+        )
+    }
+
+    static func cancelArguments(
+        controlSocket: String,
+        host: SSHHostInfo,
+        localPort: Int,
+        remotePort: Int
+    ) -> [String] {
+        controlArguments(
+            command: "cancel",
+            controlSocket: controlSocket,
+            host: host,
+            localPort: localPort,
+            remotePort: remotePort
+        )
+    }
+
+    private static func controlArguments(
+        command: String,
+        controlSocket: String,
+        host: SSHHostInfo,
+        localPort: Int,
+        remotePort: Int
+    ) -> [String] {
+        var arguments = ["-S", controlSocket, "-O", command]
+        if let sshPort = host.port {
+            arguments.append(contentsOf: ["-p", String(sshPort)])
+        }
+        let target = host.user.map { "\($0)@\(host.hostname)" } ?? host.hostname
+        arguments.append(contentsOf: [
+            "-L", "127.0.0.1:\(localPort):127.0.0.1:\(remotePort)",
+            "--", target,
+        ])
+        return arguments
+    }
+}
+
 /// Maintains one local loopback SSH forward (`127.0.0.1:<local> -> 127.0.0.1:<remote>`)
-/// backed by a borrowed `KwtSSHConnection` lease.
+/// on a borrowed kwt ControlMaster socket using `-O forward` and `-O cancel`.
 private final class T3CodeSSHTunnel: @unchecked Sendable {
     let localPort: Int
     let remotePort: Int
     let routeIdentity: String
     let localOrigin: URL
 
-    private let process: Process
+    private let host: SSHHostInfo
+    private let controlSocket: String
     private let connection: KwtSSHConnection
-    private let stderrPipe: Pipe
 
     init(
+        host: SSHHostInfo,
+        controlSocket: String,
         localPort: Int,
         remotePort: Int,
-        connection: KwtSSHConnection,
-        process: Process,
-        stderrPipe: Pipe
+        connection: KwtSSHConnection
     ) {
+        self.host = host
+        self.controlSocket = controlSocket
         self.localPort = localPort
         self.remotePort = remotePort
         routeIdentity = connection.routeIdentity
         localOrigin = URL(string: "http://127.0.0.1:\(localPort)")!
         self.connection = connection
-        self.process = process
-        self.stderrPipe = stderrPipe
     }
 
-    var isAlive: Bool {
-        process.isRunning
+    func isReachable() async -> Bool {
+        await Self.probeEndpoint(origin: localOrigin, timeout: 1.5)
     }
 
     func stop() async {
-        stderrPipe.fileHandleForReading.readabilityHandler = nil
-        if process.isRunning {
-            process.terminate()
-            let proc = process
-            await BlockingTask.run {
-                let deadline = Date().addingTimeInterval(1.5)
-                while proc.isRunning, Date() < deadline {
-                    usleep(20_000)
-                }
-                if proc.isRunning {
-                    kill(proc.processIdentifier, SIGKILL)
-                    proc.waitUntilExit()
-                }
-            }
-        }
+        let cancelArgs = T3CodeSSHTunnelCommand.cancelArguments(
+            controlSocket: controlSocket,
+            host: host,
+            localPort: localPort,
+            remotePort: remotePort
+        )
+        _ = await Self.runControlCommand(arguments: cancelArgs, timeout: 5.0)
         try? await connection.release()
     }
 
@@ -408,6 +466,15 @@ private final class T3CodeSSHTunnel: @unchecked Sendable {
         commandLease: KwtSSHCommandLease
     ) async throws -> T3CodeSSHTunnel {
         let connection = try await commandLease.acquire(on: host)
+        guard let controlSocket = T3CodeSSHTunnelCommand.controlSocket(
+            in: connection.arguments
+        ) else {
+            try? await connection.release()
+            throw T3CodeEndpointError.tunnelFailed(
+                "SSH lease for \(host.hostname) has no control socket for port forwarding."
+            )
+        }
+
         var lastError: Error = T3CodeEndpointError.tunnelFailed("Unable to bind local port.")
 
         for _ in 0 ..< 3 {
@@ -415,55 +482,42 @@ private final class T3CodeSSHTunnel: @unchecked Sendable {
                 lastError = T3CodeEndpointError.tunnelFailed("Unable to allocate local port.")
                 continue
             }
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            var arguments = [
-                "-N",
-                "-o", "BatchMode=yes",
-                "-o", "ExitOnForwardFailure=yes",
-                "-o", "ConnectTimeout=10",
-            ]
-            arguments.append(contentsOf: connection.arguments)
-            if let sshPort = host.port {
-                arguments.append(contentsOf: ["-p", String(sshPort)])
-            }
-            let target = host.user.map { "\($0)@\(host.hostname)" } ?? host.hostname
-            arguments.append(contentsOf: [
-                "-L", "127.0.0.1:\(localPort):127.0.0.1:\(remotePort)",
-                "--", target,
-            ])
-            process.arguments = arguments
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            let stderrPipe = Pipe()
-            process.standardError = stderrPipe
-            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                _ = handle.availableData
-            }
-
-            do {
-                try process.run()
-            } catch {
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-                lastError = error
+            let forwardArgs = T3CodeSSHTunnelCommand.forwardArguments(
+                controlSocket: controlSocket,
+                host: host,
+                localPort: localPort,
+                remotePort: remotePort
+            )
+            let forwardResult = await runControlCommand(arguments: forwardArgs, timeout: 8.0)
+            guard forwardResult.status == 0 else {
+                let detail = forwardResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                lastError = T3CodeEndpointError.tunnelFailed(
+                    detail.isEmpty
+                        ? "SSH forward failed (exit \(forwardResult.status))."
+                        : detail
+                )
                 continue
             }
 
             let tunnel = T3CodeSSHTunnel(
+                host: host,
+                controlSocket: controlSocket,
                 localPort: localPort,
                 remotePort: remotePort,
-                connection: connection,
-                process: process,
-                stderrPipe: stderrPipe
+                connection: connection
             )
-            if await waitUntilReachable(tunnel: tunnel, timeout: 6.0) {
+            if await waitUntilReachable(origin: tunnel.localOrigin, timeout: 4.0) {
                 return tunnel
             }
-            stderrPipe.fileHandleForReading.readabilityHandler = nil
-            if process.isRunning {
-                process.terminate()
-                process.waitUntilExit()
-            }
+
+            // Cancel the unready forward before retrying so listeners are never leaked.
+            let cancelArgs = T3CodeSSHTunnelCommand.cancelArguments(
+                controlSocket: controlSocket,
+                host: host,
+                localPort: localPort,
+                remotePort: remotePort
+            )
+            _ = await runControlCommand(arguments: cancelArgs, timeout: 5.0)
             lastError = T3CodeEndpointError.tunnelFailed(
                 "T3 Code tunnel to \(host.hostname):\(remotePort) did not become ready."
             )
@@ -473,22 +527,87 @@ private final class T3CodeSSHTunnel: @unchecked Sendable {
         throw lastError
     }
 
+    private static func runControlCommand(
+        arguments: [String],
+        timeout: TimeInterval
+    ) async -> AccountCommandOutput {
+        await BlockingTask.run {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            process.arguments = arguments
+            process.standardInput = FileHandle.nullDevice
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+            do {
+                try process.run()
+            } catch {
+                return AccountCommandOutput(
+                    status: 255,
+                    stdout: "",
+                    stderr: error.localizedDescription
+                )
+            }
+            let deadline = Date().addingTimeInterval(timeout)
+            while process.isRunning, Date() < deadline {
+                usleep(10_000)
+            }
+            if process.isRunning {
+                process.terminate()
+                let killDeadline = Date().addingTimeInterval(0.5)
+                while process.isRunning, Date() < killDeadline {
+                    usleep(10_000)
+                }
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
+                process.waitUntilExit()
+                return AccountCommandOutput(
+                    status: AccountCommandRunner.timedOutStatus,
+                    stdout: "",
+                    stderr: "SSH control command timed out."
+                )
+            }
+            process.waitUntilExit()
+            let stdout = String(
+                data: stdoutPipe.fileHandleForReading.readDataToEndOfFile(),
+                encoding: .utf8
+            ) ?? ""
+            let stderr = String(
+                data: stderrPipe.fileHandleForReading.readDataToEndOfFile(),
+                encoding: .utf8
+            ) ?? ""
+            return AccountCommandOutput(
+                status: process.terminationStatus,
+                stdout: stdout,
+                stderr: stderr
+            )
+        }
+    }
+
     private static func waitUntilReachable(
-        tunnel: T3CodeSSHTunnel,
+        origin: URL,
         timeout: TimeInterval
     ) async -> Bool {
-        let probeURL = tunnel.localOrigin.appendingPathComponent(".well-known/t3/environment")
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            guard tunnel.isAlive else { return false }
-            var request = URLRequest(url: probeURL)
-            request.timeoutInterval = 1.0
-            if let (_, response) = try? await T3CodeHostEndpoint.ephemeralURLSession.data(
-                for: request
-            ), let http = response as? HTTPURLResponse, http.statusCode == 200 {
+            if await probeEndpoint(origin: origin, timeout: 1.0) {
                 return true
             }
             try? await Task.sleep(for: .milliseconds(120))
+        }
+        return false
+    }
+
+    private static func probeEndpoint(origin: URL, timeout: TimeInterval) async -> Bool {
+        let probeURL = origin.appendingPathComponent(".well-known/t3/environment")
+        var request = URLRequest(url: probeURL)
+        request.timeoutInterval = timeout
+        if let (_, response) = try? await T3CodeHostEndpoint.ephemeralURLSession.data(
+            for: request
+        ), let http = response as? HTTPURLResponse, http.statusCode == 200 {
+            return true
         }
         return false
     }
@@ -562,7 +681,10 @@ enum T3CodeEndpointError: LocalizedError, Sendable {
 /// Persists T3 Code session cookies per durable host key under `~/.ghosthub/`
 /// (`0600`) so Ghosthub reuses an existing session across launches and tunnel
 /// port changes instead of minting a new 30-day session on every launch.
-struct T3CodeSessionCookieStore: Sendable {
+/// Serialized as an actor so concurrent hosts never overwrite each other's rows.
+actor T3CodeSessionCookieStore {
+    static let shared = T3CodeSessionCookieStore()
+
     struct StoredCookie: Codable, Equatable, Sendable {
         let name: String
         let value: String
@@ -606,7 +728,7 @@ struct T3CodeSessionCookieStore: Sendable {
 
     private let fileURL: URL
 
-    init(fileURL: URL = Self.defaultFileURL()) {
+    init(fileURL: URL = T3CodeSessionCookieStore.defaultFileURL()) {
         self.fileURL = fileURL
     }
 
@@ -708,7 +830,7 @@ actor T3CodeHostEndpoint {
         hostKey: String,
         commandRunner: AccountCommandRunner = AccountCommandRunner(),
         commandLease: KwtSSHCommandLease = KwtSSHCommandLease(),
-        cookieStore: T3CodeSessionCookieStore = T3CodeSessionCookieStore()
+        cookieStore: T3CodeSessionCookieStore = .shared
     ) {
         self.hostKey = hostKey
         dataStoreIdentifier = T3CodeHostDataStoreIdentifier.uuid(forHostKey: hostKey)
@@ -745,9 +867,14 @@ actor T3CodeHostEndpoint {
             )
             guard let descriptor = await fetchEnvironmentDescriptor(originURL: localOrigin) else {
                 await releaseTunnel()
-                return .unavailable
+                return .failure("T3 Code server did not respond.")
             }
-            let protocolVersion = String(descriptor.orchestrationProtocolVersion ?? 2)
+            let serverProtocol = descriptor.orchestrationProtocolVersion
+                ?? T3CodeShellParser.supportedProtocolVersion
+            guard serverProtocol == T3CodeShellParser.supportedProtocolVersion else {
+                return .failure("Unsupported T3 Code protocol version \(serverProtocol).")
+            }
+            let protocolVersion = String(T3CodeShellParser.supportedProtocolVersion)
             let cookie = try await ensureAuthenticated(
                 localOrigin: localOrigin,
                 runtime: runtime,
@@ -808,7 +935,7 @@ actor T3CodeHostEndpoint {
         let localOrigin = try await resolveLocalOrigin(for: runtime, on: commandHost)
         guard let descriptor = await fetchEnvironmentDescriptor(originURL: localOrigin) else {
             await releaseTunnel()
-            throw T3CodeEndpointError.serverUnavailable
+            throw T3CodeEndpointError.tunnelFailed("T3 Code server did not respond.")
         }
         let cookie = try await ensureAuthenticated(
             localOrigin: localOrigin,
@@ -868,8 +995,8 @@ actor T3CodeHostEndpoint {
             return url
         case let .ssh(info):
             if let tunnel = activeTunnel,
-               tunnel.isAlive,
-               tunnel.remotePort == runtime.port {
+               tunnel.remotePort == runtime.port,
+               await tunnel.isReachable() {
                 return tunnel.localOrigin
             }
             await releaseTunnel()
@@ -921,7 +1048,7 @@ actor T3CodeHostEndpoint {
                 runtime: runtime,
                 commandHost: commandHost
             )
-            self.cookieStore.saveCookie(cookie, forHostKey: self.hostKey)
+            await self.cookieStore.saveCookie(cookie, forHostKey: self.hostKey)
             return cookie
         }
         inFlightAuthTask = task
@@ -936,7 +1063,7 @@ actor T3CodeHostEndpoint {
     }
 
     private func loadValidPersistedCookie(originURL: URL) async -> HTTPCookie? {
-        if let stored = cookieStore.loadCookie(forHostKey: hostKey, originURL: originURL),
+        if let stored = await cookieStore.loadCookie(forHostKey: hostKey, originURL: originURL),
            await isSessionValid(originURL: originURL, cookie: stored) {
             return stored
         }
@@ -955,7 +1082,7 @@ actor T3CodeHostEndpoint {
         }
         for cookie in candidates {
             if await isSessionValid(originURL: originURL, cookie: cookie) {
-                cookieStore.saveCookie(cookie, forHostKey: hostKey)
+                await cookieStore.saveCookie(cookie, forHostKey: hostKey)
                 return cookie
             }
         }

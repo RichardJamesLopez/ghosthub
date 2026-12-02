@@ -1,7 +1,9 @@
 import Foundation
+import GhosthubTransport
 import GhosthubUI
 import GhosthubWorkspace
 import Testing
+import WebKit
 @testable import GhosthubApp
 
 @Suite("T3 Code inventory, navigation security, and per-host endpoints")
@@ -285,25 +287,72 @@ struct T3CodeInventoryTests {
                 ) == .cancel
             )
             #expect(
-                T3ThreadNavigationPolicy.popupDecision(
-                    targetURL: url,
-                    isLinkActivated: true
-                ) == .cancel
+                T3ThreadNavigationPolicy.popupDecision(targetURL: url) == .cancel
             )
         }
 
-        // Popups require both link activation and http(s).
+        // User-gesture popups (such as T3's window.open PR links) allow http(s)
+        // and block non-web schemes.
         #expect(
-            T3ThreadNavigationPolicy.popupDecision(
-                targetURL: externalHTTPS,
-                isLinkActivated: true
-            ) == .openExternal(externalHTTPS)
+            T3ThreadNavigationPolicy.popupDecision(targetURL: externalHTTPS)
+                == .openExternal(externalHTTPS)
         )
         #expect(
-            T3ThreadNavigationPolicy.popupDecision(
-                targetURL: externalHTTPS,
-                isLinkActivated: false
-            ) == .cancel
+            T3ThreadNavigationPolicy.isPairingURL(
+                URL(string: "http://127.0.0.1:41234/pair"),
+                serverOrigin: origin
+            )
+        )
+        #expect(
+            !T3ThreadNavigationPolicy.isPairingURL(
+                URL(string: "https://example.com/pair"),
+                serverOrigin: origin
+            )
+        )
+    }
+
+    @Test("Builds OpenSSH control forward and cancel commands from kwt lease arguments")
+    func sshTunnelControlCommands() {
+        let leaseArgs = [
+            "-S", "/tmp/kwt-master.sock",
+            "-o", "ControlMaster=no",
+            "-o", "BatchMode=yes",
+        ]
+        let socket = T3CodeSSHTunnelCommand.controlSocket(in: leaseArgs)
+        #expect(socket == "/tmp/kwt-master.sock")
+        #expect(T3CodeSSHTunnelCommand.controlSocket(in: ["-o", "BatchMode=yes"]) == nil)
+
+        let host = SSHHostInfo(user: "user-a", hostname: "host-a.example", port: 2222)
+        let forward = T3CodeSSHTunnelCommand.forwardArguments(
+            controlSocket: "/tmp/kwt-master.sock",
+            host: host,
+            localPort: 54321,
+            remotePort: 3773
+        )
+        #expect(
+            forward == [
+                "-S", "/tmp/kwt-master.sock",
+                "-O", "forward",
+                "-p", "2222",
+                "-L", "127.0.0.1:54321:127.0.0.1:3773",
+                "--", "user-a@host-a.example",
+            ]
+        )
+
+        let cancel = T3CodeSSHTunnelCommand.cancelArguments(
+            controlSocket: "/tmp/kwt-master.sock",
+            host: host,
+            localPort: 54321,
+            remotePort: 3773
+        )
+        #expect(
+            cancel == [
+                "-S", "/tmp/kwt-master.sock",
+                "-O", "cancel",
+                "-p", "2222",
+                "-L", "127.0.0.1:54321:127.0.0.1:3773",
+                "--", "user-a@host-a.example",
+            ]
         )
     }
 
@@ -340,6 +389,8 @@ struct T3CodeInventoryTests {
         model.ensureLoaded()
         model.ensureLoaded()
         model.ensureLoaded()
+        #expect(model.webView?.configuration.preferences
+            .javaScriptCanOpenWindowsAutomatically == false)
         try await Task.sleep(for: .milliseconds(160))
         #expect(counter.count == 1)
 
@@ -349,6 +400,51 @@ struct T3CodeInventoryTests {
         #expect(counter.count == 2)
 
         model.shutdown()
+    }
+
+    @Test("Detects client-side SPA history.replaceState(/pair) and triggers automatic repair")
+    @MainActor
+    func detectsClientSideSpaPairRedirect() async throws {
+        // Serve a tiny local loopback page that mimics TanStack Router's
+        // client-side `history.replaceState(null, "", "/pair")` on first load.
+        let server = try LocalSPATestServer()
+        defer { server.stop() }
+
+        let repairFlags = RepairFlagRecorder()
+        let selection = WorkspaceT3ThreadSelection(
+            hostID: UUID(),
+            environmentID: "env-1",
+            threadID: "thread-1"
+        )
+        let model = T3ThreadWebViewModel(
+            selection: selection,
+            hostKey: "spa-test-\(UUID().uuidString)",
+            title: "SPA test",
+            prepareEndpoint: { forceRepair in
+                repairFlags.record(forceRepair)
+                return T3PreparedWebViewEndpoint(
+                    origin: server.origin,
+                    dataStoreIdentifier: T3CodeHostDataStoreIdentifier.uuid(
+                        forHostKey: "spa-test"
+                    ),
+                    environmentID: "env-1"
+                )
+            }
+        )
+        defer { model.shutdown() }
+
+        model.ensureLoaded()
+
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline {
+            if repairFlags.snapshot.count >= 2, model.loadState == .ready {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        #expect(repairFlags.snapshot == [false, true])
+        #expect(model.loadState == .ready)
     }
 
     @Test("Percent-encodes colon-delimited imported thread IDs in thread URL")
@@ -365,8 +461,8 @@ struct T3CodeInventoryTests {
         )
     }
 
-    @Test("Persists per-host session cookies with 0600 permissions and isolates hosts")
-    func sessionCookieStorePersistenceAndIsolation() throws {
+    @Test("Persists per-host session cookies with 0600 permissions and isolates concurrent hosts")
+    func sessionCookieStorePersistenceAndIsolation() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent(
                 "ghosthub-t3-cookie-unit-\(UUID().uuidString)",
@@ -378,40 +474,36 @@ struct T3CodeInventoryTests {
         )
 
         let future = Date().addingTimeInterval(3600)
-        let cookieA = try #require(HTTPCookie(properties: [
-            .name: "t3_session_3773_same",
-            .value: "token-host-a",
-            .domain: "127.0.0.1",
-            .path: "/",
-            .expires: future,
-        ]))
-        let cookieB = try #require(HTTPCookie(properties: [
-            .name: "t3_session_3773_same",
-            .value: "token-host-b",
-            .domain: "127.0.0.1",
-            .path: "/",
-            .expires: future,
-        ]))
-
-        store.saveCookie(cookieA, forHostKey: "ssh:host-a.example")
-        store.saveCookie(cookieB, forHostKey: "ssh:host-b.example")
+        // Save 4 hosts concurrently to verify actor serialization preserves every entry.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for idx in 1 ... 4 {
+                let cookie = try #require(HTTPCookie(properties: [
+                    .name: "t3_session_3773_same",
+                    .value: "token-host-\(idx)",
+                    .domain: "127.0.0.1",
+                    .path: "/",
+                    .expires: future,
+                ]))
+                group.addTask {
+                    await store.saveCookie(cookie, forHostKey: "ssh:host-\(idx).example")
+                }
+            }
+            try await group.waitForAll()
+        }
 
         let attrs = try FileManager.default.attributesOfItem(
             atPath: tempDir.appendingPathComponent("t3-sessions.json").path
         )
         #expect((attrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
 
-        // Loading against a new ephemeral tunnel port preserves each host's own cookie.
-        let loadedA = store.loadCookie(
-            forHostKey: "ssh:host-a.example",
-            originURL: URL(string: "http://127.0.0.1:54111")!
-        )
-        let loadedB = store.loadCookie(
-            forHostKey: "ssh:host-b.example",
-            originURL: URL(string: "http://127.0.0.1:54222")!
-        )
-        #expect(loadedA?.value == "token-host-a")
-        #expect(loadedB?.value == "token-host-b")
+        // Loading against new ephemeral tunnel ports preserves every host's cookie.
+        for idx in 1 ... 4 {
+            let loaded = await store.loadCookie(
+                forHostKey: "ssh:host-\(idx).example",
+                originURL: URL(string: "http://127.0.0.1:\(54000 + idx)")!
+            )
+            #expect(loaded?.value == "token-host-\(idx)")
+        }
 
         // Expired cookies are ignored.
         let expired = try #require(HTTPCookie(properties: [
@@ -421,10 +513,10 @@ struct T3CodeInventoryTests {
             .path: "/",
             .expires: Date().addingTimeInterval(-60),
         ]))
-        store.saveCookie(expired, forHostKey: "ssh:host-a.example")
+        await store.saveCookie(expired, forHostKey: "ssh:host-1.example")
         #expect(
-            store.loadCookie(
-                forHostKey: "ssh:host-a.example",
+            await store.loadCookie(
+                forHostKey: "ssh:host-1.example",
                 originURL: URL(string: "http://127.0.0.1:54111")!
             ) == nil
         )
@@ -521,5 +613,102 @@ private final class LoadCallCounter: @unchecked Sendable {
 
     var count: Int {
         lock.withLock { value }
+    }
+}
+
+private final class RepairFlagRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flags: [Bool] = []
+
+    func record(_ flag: Bool) {
+        lock.withLock { flags.append(flag) }
+    }
+
+    var snapshot: [Bool] {
+        lock.withLock { flags }
+    }
+}
+
+/// Minimal loopback HTTP server for testing WKWebView SPA redirect detection.
+/// First request serves an HTML page that calls `history.replaceState(null, "", "/pair")`;
+/// subsequent requests serve a normal thread page.
+private final class LocalSPATestServer: @unchecked Sendable {
+    let origin: URL
+    private let listenFD: Int32
+    private let queue = DispatchQueue(label: "t3.spa.test.server")
+    private let lock = NSLock()
+    private var stopped = false
+    private var requestCount = 0
+
+    init() throws {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        var reuse: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let bound = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 8) == 0 else {
+            Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+
+        var actual = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &actual) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.getsockname(fd, sockPtr, &len)
+            }
+        }
+        let port = Int(UInt16(bigEndian: actual.sin_port))
+        listenFD = fd
+        origin = URL(string: "http://127.0.0.1:\(port)")!
+        startAccepting()
+    }
+
+    func stop() {
+        lock.withLock { stopped = true }
+        Darwin.shutdown(listenFD, SHUT_RDWR)
+        Darwin.close(listenFD)
+    }
+
+    private func startAccepting() {
+        queue.async { [weak self] in
+            while let self {
+                if lock.withLock({ self.stopped }) {
+                    break
+                }
+                let clientFD = Darwin.accept(listenFD, nil, nil)
+                if clientFD < 0 {
+                    break
+                }
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                _ = Darwin.read(clientFD, &buffer, buffer.count)
+
+                let count = lock.withLock { () -> Int in
+                    self.requestCount += 1
+                    return self.requestCount
+                }
+                let body = if count == 1 {
+                    "<!doctype html><html><body><script>history.replaceState(null,'','/pair');</script></body></html>"
+                } else {
+                    "<!doctype html><html><body><main>repaired</main></body></html>"
+                }
+                let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                _ = response.withCString { ptr in
+                    Darwin.write(clientFD, ptr, strlen(ptr))
+                }
+                Darwin.close(clientFD)
+            }
+        }
     }
 }

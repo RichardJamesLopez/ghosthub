@@ -52,18 +52,29 @@ enum T3ThreadNavigationPolicy {
         return .cancel
     }
 
+    /// Popups are gated by WebKit's `javaScriptCanOpenWindowsAutomatically = false`
+    /// user-gesture check, because T3 Code opens external and PR links via
+    /// `window.open` (reported by WebKit as `.other`, not `.linkActivated`).
+    /// Only `http` and `https` schemes may open in the default browser.
     static func popupDecision(
-        targetURL: URL?,
-        isLinkActivated: Bool
+        targetURL: URL?
     ) -> Action {
-        guard isLinkActivated,
-              let targetURL,
+        guard let targetURL,
               let scheme = targetURL.scheme?.lowercased(),
               externalBrowserSchemes.contains(scheme)
         else {
             return .cancel
         }
         return .openExternal(targetURL)
+    }
+
+    static func isPairingURL(_ url: URL?, serverOrigin: URL?) -> Bool {
+        guard let url,
+              isSameOrigin(url, serverOrigin: serverOrigin)
+        else {
+            return false
+        }
+        return url.path == "/pair"
     }
 
     static func isSameOrigin(_ url: URL, serverOrigin: URL?) -> Bool {
@@ -145,6 +156,7 @@ final class T3ThreadWebViewModel: ObservableObject {
         loadTask?.cancel()
         loadTask = nil
         hasStartedLoad = false
+        coordinator?.invalidate()
         if let webView {
             webView.stopLoading()
             webView.navigationDelegate = nil
@@ -203,6 +215,10 @@ final class T3ThreadWebViewModel: ObservableObject {
         configuration.websiteDataStore = T3CodeHostEndpointManager.websiteDataStore(
             forHostKey: hostKey
         )
+        // Enforce WebKit's user-gesture gate so background scripts cannot open
+        // browser windows, while click-triggered `window.open` (such as PR
+        // links in T3 Code) still reaches `createWebViewWith`.
+        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
         configuration.userContentController.addUserScript(Self.pinnedThreadUserScript())
 
         let view = WKWebView(frame: .zero, configuration: configuration)
@@ -220,6 +236,7 @@ final class T3ThreadWebViewModel: ObservableObject {
                 self?.handlePairingRedirect()
             }
         )
+        coordinator.observeURL(of: view)
         view.navigationDelegate = coordinator
         view.uiDelegate = coordinator
         self.coordinator = coordinator
@@ -228,6 +245,8 @@ final class T3ThreadWebViewModel: ObservableObject {
     }
 
     private func handlePairingRedirect() {
+        // Ignore duplicate KVO/didFinish callbacks while a repair load is already running.
+        guard loadTask == nil else { return }
         guard !hasAttemptedRepair else {
             loadState = .failed("T3 Code session expired. Retry to pair again.")
             return
@@ -274,6 +293,7 @@ final class T3ThreadWebViewModel: ObservableObject {
     @MainActor
     private final class NavigationCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private var serverOrigin: URL?
+        private var urlObservation: NSKeyValueObservation?
         private let onFinish: () -> Void
         private let onFail: (String) -> Void
         private let onPairingRequired: () -> Void
@@ -290,14 +310,35 @@ final class T3ThreadWebViewModel: ObservableObject {
             self.onPairingRequired = onPairingRequired
         }
 
+        func observeURL(of webView: WKWebView) {
+            urlObservation?.invalidate()
+            // TanStack Router redirects unauthenticated sessions via
+            // `history.replaceState("/pair")`, which does not fire
+            // WKNavigationDelegate methods; KVO on `webView.url` catches it.
+            urlObservation = webView.observe(\.url, options: [.new]) { [weak self] view, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if T3ThreadNavigationPolicy.isPairingURL(
+                        view.url,
+                        serverOrigin: serverOrigin
+                    ) {
+                        onPairingRequired()
+                    }
+                }
+            }
+        }
+
+        func invalidate() {
+            urlObservation?.invalidate()
+            urlObservation = nil
+        }
+
         func updateServerOrigin(_ origin: URL) {
             serverOrigin = origin
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            if let currentURL = webView.url,
-               T3ThreadNavigationPolicy.isSameOrigin(currentURL, serverOrigin: serverOrigin),
-               currentURL.path == "/pair" {
+            if T3ThreadNavigationPolicy.isPairingURL(webView.url, serverOrigin: serverOrigin) {
                 onPairingRequired()
                 return
             }
@@ -354,8 +395,7 @@ final class T3ThreadWebViewModel: ObservableObject {
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
             let decision = T3ThreadNavigationPolicy.popupDecision(
-                targetURL: navigationAction.request.url,
-                isLinkActivated: navigationAction.navigationType == .linkActivated
+                targetURL: navigationAction.request.url
             )
             if case let .openExternal(url) = decision {
                 NSWorkspace.shared.open(url)

@@ -17243,13 +17243,11 @@ extension WorkspaceSceneModel {
     ) {
         switch result {
         case let .available(threads):
+            // A watched thread may settle or age out of the sidebar's recent
+            // settled cap while still open on the server, so never close an
+            // active thread view merely because its row left the list.
             t3ThreadsByHost[hostID] = threads
             t3ThreadFreshHostIDs.insert(hostID)
-            if let active = activeT3ThreadSelection,
-               active.hostID == hostID,
-               !threads.contains(where: { $0.matches(active) }) {
-                closeT3Thread(active)
-            }
         case .unavailable:
             t3ThreadsByHost[hostID] = []
             t3ThreadFreshHostIDs.insert(hostID)
