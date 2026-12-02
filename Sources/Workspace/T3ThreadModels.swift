@@ -353,8 +353,14 @@ public enum T3ThreadFinderModel {
             for thread in catalog.threads {
                 let key = identityKey(catalog.hostKey, thread.environmentID, thread.threadID)
                 guard catalogByKey[key] == nil else { continue }
-                catalogByKey[key] = (catalog, thread)
-                catalogEntries.append((catalog, thread))
+                var normalized = thread
+                if !catalog.isOnline {
+                    normalized.isOffline = true
+                    normalized.isRunning = false
+                    normalized.needsApproval = false
+                }
+                catalogByKey[key] = (catalog, normalized)
+                catalogEntries.append((catalog, normalized))
             }
         }
 

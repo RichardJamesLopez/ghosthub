@@ -500,9 +500,23 @@ enum T3CodeSSHTunnelCommand {
     }
 }
 
+/// Interface for an active loopback SSH forward so `T3CodeHostEndpoint` can
+/// manage verified route-bound tunnels and tests can exercise replacement races
+/// deterministically.
+protocol T3CodeSSHTunneling: AnyObject, Sendable {
+    var localPort: Int { get }
+    var remotePort: Int { get }
+    var routeIdentity: String { get }
+    var destinationKey: String { get }
+    var localOrigin: URL { get }
+    var isControlSocketAlive: Bool { get }
+    func isReachable() async throws -> Bool
+    func stop() async
+}
+
 /// Maintains one local loopback SSH forward (`127.0.0.1:<local> -> 127.0.0.1:<remote>`)
 /// on a borrowed kwt ControlMaster socket using `-O forward` and `-O cancel`.
-private final class T3CodeSSHTunnel: @unchecked Sendable {
+final class T3CodeSSHTunnel: T3CodeSSHTunneling, @unchecked Sendable {
     let localPort: Int
     let remotePort: Int
     let routeIdentity: String
@@ -559,10 +573,17 @@ private final class T3CodeSSHTunnel: @unchecked Sendable {
     static func open(
         host: SSHHostInfo,
         remotePort: Int,
+        expectedRouteIdentity: String,
         commandLease: KwtSSHCommandLease
-    ) async throws -> T3CodeSSHTunnel {
+    ) async throws -> any T3CodeSSHTunneling {
         try Task.checkCancellation()
         let connection = try await commandLease.acquire(on: host)
+        guard connection.routeIdentity == expectedRouteIdentity else {
+            try? await connection.release()
+            throw T3CodeEndpointError.tunnelFailed(
+                "SSH route for \(host.hostname) changed while opening T3 Code tunnel."
+            )
+        }
         guard let controlSocket = T3CodeSSHTunnelCommand.controlSocket(
             in: connection.arguments
         ) else {
@@ -825,8 +846,9 @@ actor T3CodeSessionCookieStore {
         let expiresAt: Date?
         let isSecure: Bool
         let isHTTPOnly: Bool
+        let routeIdentity: String?
 
-        init(cookie: HTTPCookie) {
+        init(cookie: HTTPCookie, routeIdentity: String? = nil) {
             name = cookie.name
             value = cookie.value
             domain = cookie.domain
@@ -834,6 +856,7 @@ actor T3CodeSessionCookieStore {
             expiresAt = cookie.expiresDate
             isSecure = cookie.isSecure
             isHTTPOnly = cookie.isHTTPOnly
+            self.routeIdentity = routeIdentity
         }
 
         func makeHTTPCookie(for originURL: URL) -> HTTPCookie? {
@@ -869,10 +892,19 @@ actor T3CodeSessionCookieStore {
             .appendingPathComponent("t3-sessions.json")
     }
 
-    func loadCookie(forHostKey hostKey: String, originURL: URL) -> HTTPCookie? {
+    func loadCookie(
+        forHostKey hostKey: String,
+        originURL: URL,
+        expectedRouteIdentity: String? = nil
+    ) -> HTTPCookie? {
         guard let map = readMap(),
               let stored = map[hostKey]
         else {
+            return nil
+        }
+        if let expectedRouteIdentity,
+           let storedRoute = stored.routeIdentity,
+           storedRoute != expectedRouteIdentity {
             return nil
         }
         if let expiresAt = stored.expiresAt, expiresAt <= Date() {
@@ -881,9 +913,13 @@ actor T3CodeSessionCookieStore {
         return stored.makeHTTPCookie(for: originURL)
     }
 
-    func saveCookie(_ cookie: HTTPCookie, forHostKey hostKey: String) {
+    func saveCookie(
+        _ cookie: HTTPCookie,
+        forHostKey hostKey: String,
+        routeIdentity: String? = nil
+    ) {
         var map = readMap() ?? [:]
-        map[hostKey] = StoredCookie(cookie: cookie)
+        map[hostKey] = StoredCookie(cookie: cookie, routeIdentity: routeIdentity)
         writeMap(map)
     }
 
@@ -928,17 +964,28 @@ actor T3CodeHostEndpoint {
         case httpStatus(Int)
     }
 
+    typealias TunnelOpener = @Sendable (
+        _ host: SSHHostInfo,
+        _ remotePort: Int,
+        _ expectedRouteIdentity: String,
+        _ commandLease: KwtSSHCommandLease
+    ) async throws -> any T3CodeSSHTunneling
+
     let hostKey: String
     let dataStoreIdentifier: UUID
 
     private let commandRunner: AccountCommandRunner
     private let commandLease: KwtSSHCommandLease
     private let cookieStore: T3CodeSessionCookieStore
+    private let tunnelOpener: TunnelOpener
+    private let usesWebKitCookieStore: Bool
 
-    private var activeTunnel: T3CodeSSHTunnel?
+    private var activeTunnel: (any T3CodeSSHTunneling)?
     private var activeDestinationKey: String?
-    private var pendingTunnelTask: Task<T3CodeSSHTunnel, Error>?
+    private var activeRouteIdentity: String?
+    private var pendingTunnelTask: Task<any T3CodeSSHTunneling, Error>?
     private var pendingTunnelKey: String?
+    private var pendingTunnelToken: UUID?
     private var cachedCookie: HTTPCookie?
     private var lastCommittedWebKitCookieKey: String?
     private var cachedEnvironmentID: String?
@@ -946,18 +993,23 @@ actor T3CodeHostEndpoint {
     private var cachedLocalServerPID: Int32?
     private var cachedProjectNamesByID: [String: String] = [:]
     private var inFlightAuthTask: Task<HTTPCookie, Error>?
+    private var inFlightAuthRouteIdentity: String?
 
     init(
         hostKey: String,
         commandRunner: AccountCommandRunner = AccountCommandRunner(),
         commandLease: KwtSSHCommandLease = KwtSSHCommandLease(),
-        cookieStore: T3CodeSessionCookieStore = .shared
+        cookieStore: T3CodeSessionCookieStore = .shared,
+        tunnelOpener: @escaping TunnelOpener = T3CodeSSHTunnel.open,
+        usesWebKitCookieStore: Bool = true
     ) {
         self.hostKey = hostKey
         dataStoreIdentifier = T3CodeHostDataStoreIdentifier.uuid(forHostKey: hostKey)
         self.commandRunner = commandRunner
         self.commandLease = commandLease
         self.cookieStore = cookieStore
+        self.tunnelOpener = tunnelOpener
+        self.usesWebKitCookieStore = usesWebKitCookieStore
     }
 
     static func supports(_ host: CommandHost) -> Bool {
@@ -992,13 +1044,30 @@ actor T3CodeHostEndpoint {
         activeDestinationKey = nextKey
     }
 
+    /// Discards any cached tunnel, cookie, and environment state when an SSH
+    /// alias resolves to a different verified SSH route (for example, repointing
+    /// `~/.ssh/config` from machine A to machine B), while preserving reuse when
+    /// only the local forwarding port changes on the same route.
+    private func retireIfRouteChanged(
+        destinationKey: String,
+        routeIdentity: String
+    ) async {
+        if let current = activeRouteIdentity, current != routeIdentity {
+            await retire(removePersistedCookie: true)
+            activeDestinationKey = destinationKey
+        }
+        activeRouteIdentity = routeIdentity
+    }
+
     func discoverThreads(on commandHost: CommandHost) async -> T3CodeDiscoveryResult {
         guard Self.supports(commandHost) else { return .unavailable }
         guard !Task.isCancelled else { return .failure("Cancelled.") }
         await retireIfDestinationChanged(for: commandHost)
 
+        let destinationKey = Self.destinationKey(for: commandHost)
+        let probe = await probeRuntimeState(on: commandHost)
         let runtime: T3CodeRuntimeState
-        switch await probeRuntimeState(on: commandHost) {
+        switch probe.outcome {
         case let .running(state):
             runtime = state
         case .unavailable:
@@ -1009,11 +1078,15 @@ actor T3CodeHostEndpoint {
             return .failure(message)
         }
 
+        let routeIdentity = probe.routeIdentity ?? destinationKey
+        await retireIfRouteChanged(destinationKey: destinationKey, routeIdentity: routeIdentity)
+
         do {
             try Task.checkCancellation()
             let localOrigin = try await resolveLocalOrigin(
                 for: runtime,
-                on: commandHost
+                on: commandHost,
+                expectedRouteIdentity: routeIdentity
             )
             guard let descriptor = try await fetchEnvironmentDescriptor(originURL: localOrigin)
             else {
@@ -1031,6 +1104,7 @@ actor T3CodeHostEndpoint {
                 localOrigin: localOrigin,
                 runtime: runtime,
                 commandHost: commandHost,
+                expectedRouteIdentity: routeIdentity,
                 forceRePair: false
             )
             let data: Data
@@ -1045,6 +1119,7 @@ actor T3CodeHostEndpoint {
                     localOrigin: localOrigin,
                     runtime: runtime,
                     commandHost: commandHost,
+                    expectedRouteIdentity: routeIdentity,
                     forceRePair: true
                 )
                 data = try await fetchShellSnapshot(
@@ -1086,21 +1161,37 @@ actor T3CodeHostEndpoint {
         let destinationKey = Self.destinationKey(for: commandHost)
         // Fast path: reuse an already-discovered local/tunneled origin,
         // environment ID, and authenticated cookie after verifying the local
-        // server PID or SSH ControlMaster socket is still alive.
+        // server PID or SSH ControlMaster socket and verified route match.
         if !forceRepair,
            !forceRePair,
            activeDestinationKey == destinationKey,
-           let origin = cachedLocalOrigin,
-           let environmentID = cachedEnvironmentID,
-           let cookie = cachedCookie {
-            let endpointReady: Bool = switch commandHost {
+           cachedLocalOrigin != nil,
+           cachedEnvironmentID != nil,
+           cachedCookie != nil {
+            let endpointReady: Bool
+            switch commandHost {
             case .local:
-                cachedLocalServerPID.map(Self.isLocalPIDAlive) ?? false
+                endpointReady = cachedLocalServerPID.map(Self.isLocalPIDAlive) ?? false
             case .ssh:
-                activeTunnel?.destinationKey == destinationKey
-                    && activeTunnel?.isControlSocketAlive == true
+                if let currentRoute = try? await commandLease.withConnection(
+                    on: commandHost,
+                    operation: { $0?.routeIdentity }
+                ) {
+                    await retireIfRouteChanged(
+                        destinationKey: destinationKey,
+                        routeIdentity: currentRoute
+                    )
+                    endpointReady = activeTunnel?.destinationKey == destinationKey
+                        && activeTunnel?.routeIdentity == currentRoute
+                        && activeTunnel?.isControlSocketAlive == true
+                } else {
+                    endpointReady = false
+                }
             }
-            if endpointReady {
+            if endpointReady,
+               let origin = cachedLocalOrigin,
+               let environmentID = cachedEnvironmentID,
+               let cookie = cachedCookie {
                 await commitCookieToWebKitIfNeeded(cookie, force: false)
                 return T3PreparedWebViewEndpoint(
                     origin: origin,
@@ -1111,8 +1202,9 @@ actor T3CodeHostEndpoint {
             }
         }
 
+        let probe = await probeRuntimeState(on: commandHost)
         let runtime: T3CodeRuntimeState
-        switch await probeRuntimeState(on: commandHost) {
+        switch probe.outcome {
         case let .running(state):
             runtime = state
         case .unavailable:
@@ -1124,7 +1216,14 @@ actor T3CodeHostEndpoint {
             throw T3CodeEndpointError.tunnelFailed(message)
         }
 
-        let localOrigin = try await resolveLocalOrigin(for: runtime, on: commandHost)
+        let routeIdentity = probe.routeIdentity ?? destinationKey
+        await retireIfRouteChanged(destinationKey: destinationKey, routeIdentity: routeIdentity)
+
+        let localOrigin = try await resolveLocalOrigin(
+            for: runtime,
+            on: commandHost,
+            expectedRouteIdentity: routeIdentity
+        )
         guard let descriptor = try await fetchEnvironmentDescriptor(originURL: localOrigin) else {
             try Task.checkCancellation()
             await releaseTunnel()
@@ -1134,6 +1233,7 @@ actor T3CodeHostEndpoint {
             localOrigin: localOrigin,
             runtime: runtime,
             commandHost: commandHost,
+            expectedRouteIdentity: routeIdentity,
             forceRePair: forceRePair,
             syncToWebKit: true
         )
@@ -1150,10 +1250,11 @@ actor T3CodeHostEndpoint {
     func releaseTunnel() async {
         cachedLocalOrigin = nil
         cachedLocalServerPID = nil
+        pendingTunnelToken = nil
+        pendingTunnelKey = nil
         if let pending = pendingTunnelTask {
             pending.cancel()
             pendingTunnelTask = nil
-            pendingTunnelKey = nil
         }
         if let tunnel = activeTunnel {
             activeTunnel = nil
@@ -1164,21 +1265,26 @@ actor T3CodeHostEndpoint {
     func retire(removePersistedCookie: Bool) async {
         inFlightAuthTask?.cancel()
         inFlightAuthTask = nil
+        inFlightAuthRouteIdentity = nil
         cachedCookie = nil
         lastCommittedWebKitCookieKey = nil
         cachedEnvironmentID = nil
         cachedProjectNamesByID = [:]
         activeDestinationKey = nil
+        activeRouteIdentity = nil
         await releaseTunnel()
         if removePersistedCookie {
             await cookieStore.removeCookie(forHostKey: hostKey)
+            if usesWebKitCookieStore {
+                await Self.clearWebKitCookies(hostKey: hostKey)
+            }
         }
     }
 
     private func probeRuntimeState(
         on commandHost: CommandHost
-    ) async -> T3CodeRuntimeProbe.RuntimeParseOutcome {
-        guard !Task.isCancelled else { return .failure("Cancelled.") }
+    ) async -> (outcome: T3CodeRuntimeProbe.RuntimeParseOutcome, routeIdentity: String?) {
+        guard !Task.isCancelled else { return (.failure("Cancelled."), nil) }
         do {
             return try await commandLease.withConnection(on: commandHost) { connection in
                 try Task.checkCancellation()
@@ -1189,20 +1295,55 @@ actor T3CodeHostEndpoint {
                     timeout: 8
                 )
                 try Task.checkCancellation()
-                return T3CodeRuntimeProbe.parseRuntimeState(
+                let outcome = T3CodeRuntimeProbe.parseRuntimeState(
                     status: output.status,
                     stdout: output.stdout,
                     stderr: output.stderr
                 )
+                let route = commandHost == .local ? "local" : connection?.routeIdentity
+                return (outcome, route)
             }
         } catch {
-            return .failure(error.localizedDescription)
+            return (.failure(error.localizedDescription), nil)
+        }
+    }
+
+    private func commitTunnelReplacement(
+        _ tunnel: any T3CodeSSHTunneling,
+        token: UUID,
+        expectedDestinationKey: String,
+        expectedRouteIdentity: String
+    ) async throws -> any T3CodeSSHTunneling {
+        guard pendingTunnelToken == token,
+              activeDestinationKey == expectedDestinationKey,
+              activeRouteIdentity == expectedRouteIdentity,
+              tunnel.routeIdentity == expectedRouteIdentity
+        else {
+            await tunnel.stop()
+            throw CancellationError()
+        }
+        pendingTunnelTask = nil
+        pendingTunnelKey = nil
+        pendingTunnelToken = nil
+        if let previous = activeTunnel, previous !== tunnel {
+            await previous.stop()
+        }
+        activeTunnel = tunnel
+        return tunnel
+    }
+
+    private func clearPendingTunnel(token: UUID) {
+        if pendingTunnelToken == token {
+            pendingTunnelTask = nil
+            pendingTunnelKey = nil
+            pendingTunnelToken = nil
         }
     }
 
     private func resolveLocalOrigin(
         for runtime: T3CodeRuntimeState,
-        on commandHost: CommandHost
+        on commandHost: CommandHost,
+        expectedRouteIdentity: String
     ) async throws -> URL {
         try Task.checkCancellation()
         switch commandHost {
@@ -1215,61 +1356,80 @@ actor T3CodeHostEndpoint {
             return url
         case let .ssh(info):
             let destKey = T3CodeSSHTunnel.destinationKey(for: info)
-            if let tunnel = activeTunnel,
+            let targetKey = "\(destKey)|\(expectedRouteIdentity)|\(runtime.port)"
+
+            if let existingPending = pendingTunnelTask, pendingTunnelKey == targetKey {
+                let tunnel = try await existingPending.value
+                try Task.checkCancellation()
+                return tunnel.localOrigin
+            }
+
+            let checkedTunnel = activeTunnel
+            if let tunnel = checkedTunnel,
                tunnel.destinationKey == destKey,
+               tunnel.routeIdentity == expectedRouteIdentity,
                tunnel.remotePort == runtime.port,
                try await tunnel.isReachable() {
                 return tunnel.localOrigin
             }
             try Task.checkCancellation()
 
-            let targetKey = "\(destKey)|\(runtime.port)"
+            // Re-check after awaiting `isReachable()`: another caller may have
+            // already registered a replacement or installed a fresh live tunnel.
             if let existingPending = pendingTunnelTask, pendingTunnelKey == targetKey {
                 let tunnel = try await existingPending.value
+                try Task.checkCancellation()
                 return tunnel.localOrigin
             }
+            if let current = activeTunnel,
+               current !== checkedTunnel,
+               current.destinationKey == destKey,
+               current.routeIdentity == expectedRouteIdentity,
+               current.remotePort == runtime.port {
+                return current.localOrigin
+            }
 
-            await releaseTunnel()
-            try Task.checkCancellation()
+            // Register one replacement operation synchronously BEFORE awaiting
+            // teardown so concurrent callers share it rather than opening
+            // duplicate tunnels or cancelling each other's replacement.
+            let token = UUID()
+            let tunnelToStop = activeTunnel
+            activeTunnel = nil
+            cachedLocalOrigin = nil
+            let supersededPending = pendingTunnelTask
+            supersededPending?.cancel()
+            pendingTunnelKey = targetKey
+            pendingTunnelToken = token
 
+            let opener = tunnelOpener
             let lease = commandLease
-            let openTask = Task<T3CodeSSHTunnel, Error> {
-                try await T3CodeSSHTunnel.open(
-                    host: info,
-                    remotePort: runtime.port,
-                    commandLease: lease
-                )
+            let openTask = Task<any T3CodeSSHTunneling, Error> {
+                if let tunnelToStop {
+                    await tunnelToStop.stop()
+                }
+                do {
+                    let tunnel = try await opener(
+                        info,
+                        runtime.port,
+                        expectedRouteIdentity,
+                        lease
+                    )
+                    return try await self.commitTunnelReplacement(
+                        tunnel,
+                        token: token,
+                        expectedDestinationKey: destKey,
+                        expectedRouteIdentity: expectedRouteIdentity
+                    )
+                } catch {
+                    self.clearPendingTunnel(token: token)
+                    throw error
+                }
             }
             pendingTunnelTask = openTask
-            pendingTunnelKey = targetKey
 
-            do {
-                let tunnel = try await withTaskCancellationHandler {
-                    try await openTask.value
-                } onCancel: {
-                    openTask.cancel()
-                }
-                if pendingTunnelKey == targetKey {
-                    pendingTunnelTask = nil
-                    pendingTunnelKey = nil
-                }
-                // Guard against destination change or superseding tunnel while awaiting open.
-                guard activeDestinationKey == destKey, !Task.isCancelled else {
-                    await tunnel.stop()
-                    throw CancellationError()
-                }
-                if let previous = activeTunnel, previous !== tunnel {
-                    await previous.stop()
-                }
-                activeTunnel = tunnel
-                return tunnel.localOrigin
-            } catch {
-                if pendingTunnelKey == targetKey {
-                    pendingTunnelTask = nil
-                    pendingTunnelKey = nil
-                }
-                throw error
-            }
+            let tunnel = try await openTask.value
+            try Task.checkCancellation()
+            return tunnel.localOrigin
         }
     }
 
@@ -1277,19 +1437,24 @@ actor T3CodeHostEndpoint {
         localOrigin: URL,
         runtime: T3CodeRuntimeState,
         commandHost: CommandHost,
+        expectedRouteIdentity: String,
         forceRePair: Bool,
         syncToWebKit: Bool = false
     ) async throws -> HTTPCookie {
         try Task.checkCancellation()
         if !forceRePair {
             if let cached = cachedCookie,
+               activeRouteIdentity == expectedRouteIdentity,
                try await isSessionValid(originURL: localOrigin, cookie: cached) {
                 if syncToWebKit {
                     await commitCookieToWebKit(cached)
                 }
                 return cached
             }
-            if let persisted = try await loadValidPersistedCookie(originURL: localOrigin) {
+            if let persisted = try await loadValidPersistedCookie(
+                originURL: localOrigin,
+                expectedRouteIdentity: expectedRouteIdentity
+            ) {
                 cachedCookie = persisted
                 if syncToWebKit {
                     await commitCookieToWebKit(persisted)
@@ -1299,7 +1464,8 @@ actor T3CodeHostEndpoint {
         }
 
         try Task.checkCancellation()
-        if let existingTask = inFlightAuthTask {
+        if let existingTask = inFlightAuthTask,
+           inFlightAuthRouteIdentity == expectedRouteIdentity {
             let cookie = try await existingTask.value
             if syncToWebKit {
                 await commitCookieToWebKit(cookie)
@@ -1311,18 +1477,35 @@ actor T3CodeHostEndpoint {
             let cookie = try await self.pairAndExchangeCookie(
                 localOrigin: localOrigin,
                 runtime: runtime,
-                commandHost: commandHost
+                commandHost: commandHost,
+                expectedRouteIdentity: expectedRouteIdentity
             )
-            await self.cookieStore.saveCookie(cookie, forHostKey: self.hostKey)
+            guard self.isActiveRoute(expectedRouteIdentity) else {
+                throw CancellationError()
+            }
+            await self.cookieStore.saveCookie(
+                cookie,
+                forHostKey: self.hostKey,
+                routeIdentity: expectedRouteIdentity
+            )
             return cookie
         }
         inFlightAuthTask = task
-        defer { inFlightAuthTask = nil }
+        inFlightAuthRouteIdentity = expectedRouteIdentity
+        defer {
+            if inFlightAuthRouteIdentity == expectedRouteIdentity {
+                inFlightAuthTask = nil
+                inFlightAuthRouteIdentity = nil
+            }
+        }
 
         let cookie = try await withTaskCancellationHandler {
             try await task.value
         } onCancel: {
             task.cancel()
+        }
+        guard activeRouteIdentity == expectedRouteIdentity else {
+            throw CancellationError()
         }
         cachedCookie = cookie
         if syncToWebKit {
@@ -1331,12 +1514,24 @@ actor T3CodeHostEndpoint {
         return cookie
     }
 
-    private func loadValidPersistedCookie(originURL: URL) async throws -> HTTPCookie? {
+    private func isActiveRoute(_ routeIdentity: String) -> Bool {
+        activeRouteIdentity == routeIdentity
+    }
+
+    private func loadValidPersistedCookie(
+        originURL: URL,
+        expectedRouteIdentity: String
+    ) async throws -> HTTPCookie? {
         try Task.checkCancellation()
-        if let stored = await cookieStore.loadCookie(forHostKey: hostKey, originURL: originURL),
-           try await isSessionValid(originURL: originURL, cookie: stored) {
+        if let stored = await cookieStore.loadCookie(
+            forHostKey: hostKey,
+            originURL: originURL,
+            expectedRouteIdentity: expectedRouteIdentity
+        ),
+            try await isSessionValid(originURL: originURL, cookie: stored) {
             return stored
         }
+        guard usesWebKitCookieStore else { return nil }
         let expectedCookieName = try await fetchExpectedSessionCookieName(originURL: originURL)
         let storedCookies = await readPersistedCookies()
         let candidates = storedCookies.filter { cookie in
@@ -1352,7 +1547,11 @@ actor T3CodeHostEndpoint {
         }
         for cookie in candidates {
             if try await isSessionValid(originURL: originURL, cookie: cookie) {
-                await cookieStore.saveCookie(cookie, forHostKey: hostKey)
+                await cookieStore.saveCookie(
+                    cookie,
+                    forHostKey: hostKey,
+                    routeIdentity: expectedRouteIdentity
+                )
                 return cookie
             }
         }
@@ -1410,9 +1609,26 @@ actor T3CodeHostEndpoint {
     private func pairAndExchangeCookie(
         localOrigin: URL,
         runtime: T3CodeRuntimeState,
-        commandHost: CommandHost
+        commandHost: CommandHost,
+        expectedRouteIdentity: String
     ) async throws -> HTTPCookie {
-        let token = try await mintPairingToken(runtime: runtime, on: commandHost)
+        let token = try await mintPairingToken(
+            runtime: runtime,
+            on: commandHost,
+            expectedRouteIdentity: expectedRouteIdentity
+        )
+        // Re-verify that the local origin still belongs to the exact SSH route
+        // that minted the pairing token before transmitting the credential.
+        if case .ssh = commandHost {
+            guard activeRouteIdentity == expectedRouteIdentity,
+                  activeTunnel?.routeIdentity == expectedRouteIdentity,
+                  activeTunnel?.localOrigin == localOrigin
+            else {
+                throw T3CodeEndpointError.tunnelFailed(
+                    "SSH route changed before exchanging T3 Code pairing token."
+                )
+            }
+        }
         let exchangeURL = localOrigin.appendingPathComponent("api/auth/browser-session")
         var request = URLRequest(url: exchangeURL)
         request.httpMethod = "POST"
@@ -1442,11 +1658,19 @@ actor T3CodeHostEndpoint {
 
     private func mintPairingToken(
         runtime: T3CodeRuntimeState,
-        on commandHost: CommandHost
+        on commandHost: CommandHost,
+        expectedRouteIdentity: String
     ) async throws -> String {
         let command = T3CodeRuntimeProbe.pairCommand(runtime: runtime)
         let result = try await commandLease.withConnection(on: commandHost) { connection in
-            await self.runShellCommand(
+            if case .ssh = commandHost,
+               let connection,
+               connection.routeIdentity != expectedRouteIdentity {
+                throw T3CodeEndpointError.tunnelFailed(
+                    "SSH route changed before minting T3 Code pairing token."
+                )
+            }
+            return await self.runShellCommand(
                 command,
                 on: commandHost,
                 connection: connection,
@@ -1503,12 +1727,22 @@ actor T3CodeHostEndpoint {
     }
 
     private func commitCookieToWebKitIfNeeded(_ cookie: HTTPCookie, force: Bool) async {
+        guard usesWebKitCookieStore else { return }
         let key = "\(cookie.name)=\(cookie.value)"
         if !force, lastCommittedWebKitCookieKey == key {
             return
         }
         await Self.commitCookieToWebKit(cookie, hostKey: hostKey)
         lastCommittedWebKitCookieKey = key
+    }
+
+    @MainActor
+    private static func clearWebKitCookies(hostKey: String) async {
+        let store = T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+        let cookies = await store.httpCookieStore.allCookies()
+        for cookie in cookies where cookie.name.hasPrefix("t3_session") {
+            await store.httpCookieStore.deleteCookie(cookie)
+        }
     }
 
     @MainActor

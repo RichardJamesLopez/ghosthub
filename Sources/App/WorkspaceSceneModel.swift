@@ -17542,7 +17542,10 @@ extension WorkspaceSceneModel {
             if let originString = serverOrigin ?? threads.first?.serverOrigin,
                let newOrigin = URL(string: originString) {
                 let hostKey = resolvedT3HostKey(for: hostID)
-                retainedT3WebViewModelsByHostKey[hostKey]?.reconcileServerOrigin(newOrigin)
+                retainedT3WebViewModelsByHostKey[hostKey]?.reconcileServerOrigin(
+                    newOrigin,
+                    hostJustRecovered: !wasAvailable
+                )
             }
         case .unavailable:
             t3CatalogByHost[hostID] = []
@@ -17724,11 +17727,22 @@ extension WorkspaceSceneModel {
         guard !isShutDown else { return }
         _ = recordWatchedT3Thread(selection, fallbackSummary: fallbackSummary)
         let hostKey = windowStateHostKey(for: selection.hostID)
+        let hostKind: HostKind?
+        if let host = snapshot.host(id: selection.hostID) {
+            hostKind = host.kind
+        } else if inventoryHosts[selection.hostID] == .local || selection.hostID == localHostID {
+            hostKind = .selfHost
+        } else if case .ssh = inventoryHosts[selection.hostID] {
+            hostKind = .remote
+        } else {
+            hostKind = nil
+        }
         let state = WorkspaceWindowState(
             windowID: UUID(),
             navigation: WorkspaceNavigationDescriptor(hostKey: hostKey),
             t3Thread: WorkspaceT3ThreadDescriptor(
                 hostKey: hostKey,
+                hostKind: hostKind,
                 environmentID: selection.environmentID,
                 threadID: selection.threadID
             )

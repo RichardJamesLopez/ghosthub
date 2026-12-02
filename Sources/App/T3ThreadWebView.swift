@@ -211,6 +211,8 @@ final class T3ThreadWebViewModel: ObservableObject {
     private var hasAttemptedRepair = false
     private var hasAttemptedLoadRecovery = false
     private var lastLoadUsedFastPath = false
+    private var isRecoverableLoadFailure = false
+    private var hasRetriedRecoverableFailureForCurrentOrigin = false
 
     init(
         selection: WorkspaceT3ThreadSelection,
@@ -310,6 +312,10 @@ final class T3ThreadWebViewModel: ObservableObject {
             threadID: newSelection.threadID
         )
         if sameThread {
+            if case .failed = loadState, isRecoverableLoadFailure {
+                reload(forceRepair: false)
+                return
+            }
             if loadState == .ready,
                loadTask == nil,
                let webView,
@@ -403,22 +409,27 @@ final class T3ThreadWebViewModel: ObservableObject {
     }
 
     /// Automatically reloads the webview when a remote host's SSH tunnel
-    /// reconnects on a new loopback port, or retries a pane whose initial load
-    /// failed while the host was offline (`loadedOrigin == nil`).
-    func reconcileServerOrigin(_ origin: URL) {
+    /// reconnects on a new loopback port, or retries a recoverable document
+    /// load failure once discovery confirms the server is reachable again
+    /// (including restarts on the same port).
+    func reconcileServerOrigin(_ origin: URL, hostJustRecovered: Bool = false) {
         guard hasStartedLoad, loadTask == nil else {
             return
         }
-        let failedBeforeConnecting: Bool
-        if loadedOrigin == nil, case .failed = loadState {
-            failedBeforeConnecting = true
-        } else {
-            failedBeforeConnecting = false
-        }
-        guard failedBeforeConnecting || (loadedOrigin != nil && loadedOrigin != origin) else {
+        if loadedOrigin != nil, loadedOrigin != origin {
+            hasRetriedRecoverableFailureForCurrentOrigin = false
+            reload(forceRepair: false)
             return
         }
-        reload(forceRepair: false)
+        if hostJustRecovered {
+            hasRetriedRecoverableFailureForCurrentOrigin = false
+        }
+        if case .failed = loadState,
+           isRecoverableLoadFailure,
+           loadedOrigin == nil || !hasRetriedRecoverableFailureForCurrentOrigin {
+            hasRetriedRecoverableFailureForCurrentOrigin = true
+            reload(forceRepair: false)
+        }
     }
 
     func shutdown() {
@@ -428,6 +439,8 @@ final class T3ThreadWebViewModel: ObservableObject {
         repairResetTask = nil
         hasStartedLoad = false
         loadedOrigin = nil
+        isRecoverableLoadFailure = false
+        hasRetriedRecoverableFailureForCurrentOrigin = false
         coordinator?.invalidate()
         if let webView {
             webView.stopLoading()
@@ -443,6 +456,7 @@ final class T3ThreadWebViewModel: ObservableObject {
         repairResetTask?.cancel()
         repairResetTask = nil
         hasStartedLoad = true
+        isRecoverableLoadFailure = false
         loadState = .loading
         // Create the WKWebView immediately so SwiftUI attaches it with a
         // real non-zero frame before the initial navigation starts.
@@ -464,6 +478,7 @@ final class T3ThreadWebViewModel: ObservableObject {
                 if !environmentID.isEmpty,
                    !endpoint.environmentID.isEmpty,
                    environmentID != endpoint.environmentID {
+                    isRecoverableLoadFailure = false
                     loadState = .failed(
                         "This T3 Code host's environment changed. Re-open the thread from the T3 finder."
                     )
@@ -477,8 +492,12 @@ final class T3ThreadWebViewModel: ObservableObject {
                     environmentID: resolvedEnvironment,
                     threadID: threadID
                 ) else {
+                    isRecoverableLoadFailure = false
                     loadState = .failed("Unable to build T3 Code thread URL.")
                     return
+                }
+                if loadedOrigin != endpoint.origin {
+                    hasRetriedRecoverableFailureForCurrentOrigin = false
                 }
                 loadedOrigin = endpoint.origin
                 lastLoadUsedFastPath = endpoint.usedFastPath
@@ -486,6 +505,7 @@ final class T3ThreadWebViewModel: ObservableObject {
                 view.load(URLRequest(url: targetURL))
             } catch {
                 guard let self, !Task.isCancelled else { return }
+                isRecoverableLoadFailure = true
                 loadState = .failed(error.localizedDescription)
             }
         }
@@ -513,6 +533,8 @@ final class T3ThreadWebViewModel: ObservableObject {
             onFinish: { [weak self] in
                 guard let self else { return }
                 hasAttemptedLoadRecovery = false
+                isRecoverableLoadFailure = false
+                hasRetriedRecoverableFailureForCurrentOrigin = false
                 loadState = .ready
                 // Keep `hasAttemptedRepair` sticky across immediate post-load
                 // client-side `/pair` redirects so a rejected cookie cannot
@@ -539,6 +561,7 @@ final class T3ThreadWebViewModel: ObservableObject {
                     startLoad(forceRepair: true, forceRePair: false)
                     return
                 }
+                isRecoverableLoadFailure = true
                 loadState = .failed(message)
             },
             onPairingRequired: { [weak self] in
@@ -559,6 +582,7 @@ final class T3ThreadWebViewModel: ObservableObject {
         // Ignore duplicate KVO/didFinish callbacks while a repair load is already running.
         guard loadTask == nil else { return }
         guard !hasAttemptedRepair else {
+            isRecoverableLoadFailure = false
             loadState = .failed("T3 Code session expired. Retry to pair again.")
             return
         }

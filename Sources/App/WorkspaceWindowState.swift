@@ -133,6 +133,7 @@ struct WorkspaceBackendTerminalDescriptor: Codable, Hashable, Sendable {
 
 struct WorkspaceT3ThreadDescriptor: Codable, Hashable, Sendable {
     var hostKey: String
+    var hostKind: HostKind? = nil
     var environmentID: String
     var threadID: String
 }
@@ -344,6 +345,7 @@ struct WorkspaceWindowState: Codable, Hashable, Sendable {
             guard !hasContradictoryPresentations,
                   let activeHost = snapshot.host(id: active.hostID),
                   let navigation,
+                  activeHost.id == host?.id,
                   activeHost.configKey == navigation.hostKey,
                   selection.selectedProjectID == nil,
                   selection.selectedWorktreeID == nil,
@@ -353,6 +355,7 @@ struct WorkspaceWindowState: Codable, Hashable, Sendable {
             else { return nil }
             return WorkspaceT3ThreadDescriptor(
                 hostKey: activeHost.configKey,
+                hostKind: activeHost.kind,
                 environmentID: active.environmentID,
                 threadID: active.threadID
             )
@@ -628,8 +631,9 @@ enum WorkspaceWindowRestorationResolver {
             else { return .invalid }
         }
 
-        guard let host = snapshot.hosts.first(where: {
-            $0.configKey == navigation.hostKey
+        guard let host = snapshot.hosts.first(where: { candidate in
+            candidate.configKey == navigation.hostKey
+                && (state.t3Thread?.hostKind == nil || candidate.kind == state.t3Thread?.hostKind)
         }) else {
             return .pending(selection: nil)
         }
