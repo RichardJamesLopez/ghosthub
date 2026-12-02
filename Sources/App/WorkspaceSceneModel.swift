@@ -17544,7 +17544,8 @@ extension WorkspaceSceneModel {
                 let hostKey = resolvedT3HostKey(for: hostID)
                 retainedT3WebViewModelsByHostKey[hostKey]?.reconcileServerOrigin(
                     newOrigin,
-                    hostJustRecovered: !wasAvailable
+                    hostJustRecovered: !wasAvailable,
+                    discoveredEnvironmentID: threads.first?.environmentID
                 )
             }
         case .unavailable:

@@ -1027,19 +1027,15 @@ final class SettingsStoreTests {
             )
         )
 
-        let reloaded = makeSUT()
-        #expect(
-            reloaded.t3AppearancePreferences == T3AppearancePreferences(
-                colorScheme: .dark,
-                usesCustomLayoutAndTypography: true,
-                chatWidth: .full,
-                interfaceFontSize: 20,
-                codeFontSize: 10,
-                diffLayout: .split,
-                diffColorScheme: .blueOrange,
-                wordWrap: false
-            )
-        )
+        let reloaded = makeSUT().t3AppearancePreferences
+        #expect(reloaded.colorScheme == .dark)
+        #expect(reloaded.usesCustomLayoutAndTypography)
+        #expect(reloaded.chatWidth == .full)
+        #expect(reloaded.interfaceFontSize == 20)
+        #expect(reloaded.codeFontSize == 10)
+        #expect(reloaded.diffLayout == .split)
+        #expect(reloaded.diffColorScheme == .blueOrange)
+        #expect(!reloaded.wordWrap)
     }
 
     @Test

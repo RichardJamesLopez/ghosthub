@@ -190,11 +190,12 @@ final class T3ThreadWebViewModel: ObservableObject {
     typealias EndpointPreparer = @Sendable (_ forceRepair: Bool, _ forceRePair: Bool) async throws
         -> T3PreparedWebViewEndpoint
     typealias AppearancePayloadProvider = @MainActor () -> T3ResolvedAppearancePayload
-    typealias WebsiteDataStoreProvider = @MainActor () -> WKWebsiteDataStore
+    typealias WebsiteDataStoreProvider = @MainActor (UUID) -> WKWebsiteDataStore
 
     @Published private(set) var loadState: LoadState = .loading
     @Published private(set) var selection: WorkspaceT3ThreadSelection
     @Published private(set) var title: String
+    @Published private(set) var webView: WKWebView?
 
     let hostKey: String
 
@@ -202,7 +203,7 @@ final class T3ThreadWebViewModel: ObservableObject {
     private let appearancePayloadProvider: AppearancePayloadProvider
     private let websiteDataStoreProvider: WebsiteDataStoreProvider
 
-    private(set) var webView: WKWebView?
+    private var activeDataStoreIdentifier: UUID?
     private(set) var loadedOrigin: URL?
     private var coordinator: NavigationCoordinator?
     private var loadTask: Task<Void, Never>?
@@ -228,8 +229,8 @@ final class T3ThreadWebViewModel: ObservableObject {
         self.hostKey = hostKey
         self.title = title
         self.appearancePayloadProvider = appearancePayloadProvider
-        self.websiteDataStoreProvider = websiteDataStoreProvider ?? {
-            T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+        self.websiteDataStoreProvider = websiteDataStoreProvider ?? { identifier in
+            T3CodeHostEndpointManager.websiteDataStore(forIdentifier: identifier)
         }
         prepareEndpoint = { forceRepair, forceRePair in
             try await T3CodeHostEndpointManager.shared.prepareWebViewLoad(
@@ -258,8 +259,8 @@ final class T3ThreadWebViewModel: ObservableObject {
         self.hostKey = hostKey
         self.title = title
         self.appearancePayloadProvider = appearancePayloadProvider
-        self.websiteDataStoreProvider = websiteDataStoreProvider ?? {
-            T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+        self.websiteDataStoreProvider = websiteDataStoreProvider ?? { identifier in
+            T3CodeHostEndpointManager.websiteDataStore(forIdentifier: identifier)
         }
         self.prepareEndpoint = prepareEndpoint
     }
@@ -282,8 +283,8 @@ final class T3ThreadWebViewModel: ObservableObject {
         self.hostKey = hostKey
         self.title = title
         self.appearancePayloadProvider = appearancePayloadProvider
-        self.websiteDataStoreProvider = websiteDataStoreProvider ?? {
-            T3CodeHostEndpointManager.websiteDataStore(forHostKey: hostKey)
+        self.websiteDataStoreProvider = websiteDataStoreProvider ?? { identifier in
+            T3CodeHostEndpointManager.websiteDataStore(forIdentifier: identifier)
         }
         self.prepareEndpoint = { forceRepair, forceRePair in
             try await prepareEndpoint(forceRepair || forceRePair)
@@ -304,6 +305,9 @@ final class T3ThreadWebViewModel: ObservableObject {
         title newTitle: String
     ) {
         let sameThread = selection == newSelection
+        let environmentChanged = !selection.environmentID.isEmpty
+            && !newSelection.environmentID.isEmpty
+            && selection.environmentID != newSelection.environmentID
         selection = newSelection
         title = newTitle
 
@@ -326,6 +330,13 @@ final class T3ThreadWebViewModel: ObservableObject {
                 return
             }
             ensureLoaded()
+            return
+        }
+
+        if environmentChanged {
+            teardownWebView()
+            loadedOrigin = nil
+            startLoad(forceRepair: false, forceRePair: false)
             return
         }
 
@@ -409,10 +420,27 @@ final class T3ThreadWebViewModel: ObservableObject {
     }
 
     /// Automatically reloads the webview when a remote host's SSH tunnel
-    /// reconnects on a new loopback port, or retries a recoverable document
-    /// load failure once discovery confirms the server is reachable again
-    /// (including restarts on the same port).
-    func reconcileServerOrigin(_ origin: URL, hostJustRecovered: Bool = false) {
+    /// reconnects on a new loopback port, tears down the retained view if the
+    /// host's T3 environment changed, or retries a recoverable document load
+    /// failure once discovery confirms the server is reachable again (including
+    /// restarts on the same port).
+    func reconcileServerOrigin(
+        _ origin: URL,
+        hostJustRecovered: Bool = false,
+        discoveredEnvironmentID: String? = nil
+    ) {
+        if let discoveredEnvironmentID,
+           !discoveredEnvironmentID.isEmpty,
+           !selection.environmentID.isEmpty,
+           discoveredEnvironmentID != selection.environmentID {
+            teardownWebView()
+            loadedOrigin = nil
+            isRecoverableLoadFailure = false
+            loadState = .failed(
+                "This T3 Code host's environment changed. Re-open the thread from the T3 finder."
+            )
+            return
+        }
         guard hasStartedLoad, loadTask == nil else {
             return
         }
@@ -441,14 +469,20 @@ final class T3ThreadWebViewModel: ObservableObject {
         loadedOrigin = nil
         isRecoverableLoadFailure = false
         hasRetriedRecoverableFailureForCurrentOrigin = false
+        teardownWebView()
+    }
+
+    private func teardownWebView() {
         coordinator?.invalidate()
+        coordinator = nil
         if let webView {
             webView.stopLoading()
             webView.navigationDelegate = nil
             webView.uiDelegate = nil
+            webView.removeFromSuperview()
         }
         webView = nil
-        coordinator = nil
+        activeDataStoreIdentifier = nil
     }
 
     private func startLoad(forceRepair: Bool, forceRePair: Bool) {
@@ -458,9 +492,6 @@ final class T3ThreadWebViewModel: ObservableObject {
         hasStartedLoad = true
         isRecoverableLoadFailure = false
         loadState = .loading
-        // Create the WKWebView immediately so SwiftUI attaches it with a
-        // real non-zero frame before the initial navigation starts.
-        let view = ensureWebView()
 
         let prepare = prepareEndpoint
         let environmentID = selection.environmentID
@@ -478,6 +509,8 @@ final class T3ThreadWebViewModel: ObservableObject {
                 if !environmentID.isEmpty,
                    !endpoint.environmentID.isEmpty,
                    environmentID != endpoint.environmentID {
+                    teardownWebView()
+                    loadedOrigin = nil
                     isRecoverableLoadFailure = false
                     loadState = .failed(
                         "This T3 Code host's environment changed. Re-open the thread from the T3 finder."
@@ -496,6 +529,11 @@ final class T3ThreadWebViewModel: ObservableObject {
                     loadState = .failed("Unable to build T3 Code thread URL.")
                     return
                 }
+                if activeDataStoreIdentifier != nil,
+                   activeDataStoreIdentifier != endpoint.dataStoreIdentifier {
+                    teardownWebView()
+                }
+                let view = ensureWebView(dataStoreIdentifier: endpoint.dataStoreIdentifier)
                 if loadedOrigin != endpoint.origin {
                     hasRetriedRecoverableFailureForCurrentOrigin = false
                 }
@@ -511,12 +549,13 @@ final class T3ThreadWebViewModel: ObservableObject {
         }
     }
 
-    private func ensureWebView() -> WKWebView {
-        if let webView {
+    private func ensureWebView(dataStoreIdentifier: UUID) -> WKWebView {
+        if let webView, activeDataStoreIdentifier == dataStoreIdentifier {
             return webView
         }
+        teardownWebView()
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = websiteDataStoreProvider()
+        configuration.websiteDataStore = websiteDataStoreProvider(dataStoreIdentifier)
         // Enforce WebKit's user-gesture gate so background scripts cannot open
         // browser windows, while click-triggered `window.open` (such as PR
         // links in T3 Code) still reaches `createWebViewWith`.
@@ -572,6 +611,7 @@ final class T3ThreadWebViewModel: ObservableObject {
         view.navigationDelegate = coordinator
         view.uiDelegate = coordinator
         self.coordinator = coordinator
+        activeDataStoreIdentifier = dataStoreIdentifier
         webView = view
         return view
     }

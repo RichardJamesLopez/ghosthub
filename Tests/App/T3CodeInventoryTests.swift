@@ -34,6 +34,33 @@ struct T3CodeInventoryTests {
         #expect(localA == localB)
         #expect(localA != remoteA)
         #expect(remoteA != remoteB)
+
+        // Scoped identifiers stay identical across forwarding port changes on the same
+        // route + environment, and diverge whenever either route or environment changes.
+        let scopedA1 = T3CodeHostDataStoreIdentifier.uuid(
+            forHostKey: "ssh:alias",
+            routeIdentity: "route-A",
+            environmentID: "env-A"
+        )
+        let scopedA2 = T3CodeHostDataStoreIdentifier.uuid(
+            forHostKey: "ssh:alias",
+            routeIdentity: "route-A",
+            environmentID: "env-A"
+        )
+        let scopedDifferentRoute = T3CodeHostDataStoreIdentifier.uuid(
+            forHostKey: "ssh:alias",
+            routeIdentity: "route-B",
+            environmentID: "env-A"
+        )
+        let scopedDifferentEnv = T3CodeHostDataStoreIdentifier.uuid(
+            forHostKey: "ssh:alias",
+            routeIdentity: "route-A",
+            environmentID: "env-B"
+        )
+        #expect(scopedA1 == scopedA2)
+        #expect(scopedA1 != scopedDifferentRoute)
+        #expect(scopedA1 != scopedDifferentEnv)
+        #expect(scopedDifferentRoute != scopedDifferentEnv)
     }
 
     @Test("Allows only loopback origins for T3 Code endpoints")
@@ -436,7 +463,7 @@ struct T3CodeInventoryTests {
             selection: selection,
             hostKey: "ssh:host-a.example",
             title: "Test thread",
-            websiteDataStoreProvider: { .nonPersistent() },
+            websiteDataStoreProvider: { _ in .nonPersistent() },
             prepareEndpoint: { _ in
                 let call = counter.next()
                 try await Task.sleep(for: .milliseconds(80))
@@ -454,10 +481,10 @@ struct T3CodeInventoryTests {
         model.ensureLoaded()
         model.ensureLoaded()
         model.ensureLoaded()
-        #expect(model.webView?.configuration.preferences
-            .javaScriptCanOpenWindowsAutomatically == false)
         try await Task.sleep(for: .milliseconds(160))
         #expect(counter.count == 1)
+        #expect(model.webView?.configuration.preferences
+            .javaScriptCanOpenWindowsAutomatically == false)
 
         // Explicit reload resolves a new dynamic port rather than reusing the old one.
         model.reload(forceRepair: false)
@@ -485,7 +512,7 @@ struct T3CodeInventoryTests {
             selection: selection,
             hostKey: "spa-test-\(UUID().uuidString)",
             title: "SPA test",
-            websiteDataStoreProvider: { .nonPersistent() },
+            websiteDataStoreProvider: { _ in .nonPersistent() },
             prepareEndpoint: { forceRepair in
                 repairFlags.record(forceRepair)
                 return T3PreparedWebViewEndpoint(
@@ -976,7 +1003,7 @@ struct T3CodeInventoryTests {
             selection: selection,
             hostKey: "remote-reconnect",
             title: "Reconnect Thread",
-            websiteDataStoreProvider: { .nonPersistent() }
+            websiteDataStoreProvider: { _ in .nonPersistent() }
         ) { _ in
             let attempt = callCounter.next()
             let origin = attempt == 1 ? serverA.origin : serverB.origin
@@ -1055,7 +1082,7 @@ struct T3CodeInventoryTests {
             selection: threadA,
             hostKey: "spa-nav-\(UUID().uuidString)",
             title: "Thread A",
-            websiteDataStoreProvider: { .nonPersistent() }
+            websiteDataStoreProvider: { _ in .nonPersistent() }
         ) { _ in
             _ = prepareCounter.next()
             return T3PreparedWebViewEndpoint(
@@ -1115,7 +1142,7 @@ struct T3CodeInventoryTests {
             hostKey: "appearance-test-\(UUID().uuidString)",
             title: "Appearance Thread",
             appearancePayloadProvider: { initialPayload },
-            websiteDataStoreProvider: { .nonPersistent() }
+            websiteDataStoreProvider: { _ in .nonPersistent() }
         ) { _ in
             T3PreparedWebViewEndpoint(
                 origin: server.origin,
@@ -1370,7 +1397,7 @@ struct T3CodeInventoryTests {
             selection: selection,
             hostKey: "delayed-pair-\(UUID().uuidString)",
             title: "Loop test",
-            websiteDataStoreProvider: { .nonPersistent() },
+            websiteDataStoreProvider: { _ in .nonPersistent() },
             prepareEndpoint: { _, forceRePair in
                 repairFlags.record(forceRePair)
                 return T3PreparedWebViewEndpoint(
@@ -1417,7 +1444,7 @@ struct T3CodeInventoryTests {
             selection: selection,
             hostKey: "env-mismatch-\(UUID().uuidString)",
             title: "Old Env Thread",
-            websiteDataStoreProvider: { .nonPersistent() }
+            websiteDataStoreProvider: { _ in .nonPersistent() }
         ) { _ in
             T3PreparedWebViewEndpoint(
                 origin: URL(string: "http://127.0.0.1:45100")!,
@@ -1442,7 +1469,7 @@ struct T3CodeInventoryTests {
             selection: selection,
             hostKey: "offline-recovery-\(UUID().uuidString)",
             title: "Offline Thread",
-            websiteDataStoreProvider: { .nonPersistent() }
+            websiteDataStoreProvider: { _ in .nonPersistent() }
         ) { _ in
             let attempt = attempts.next()
             if attempt == 1 {
@@ -1605,7 +1632,7 @@ struct T3CodeInventoryTests {
             selection: selection,
             hostKey: "same-port-\(UUID().uuidString)",
             title: "Same Port Thread",
-            websiteDataStoreProvider: { .nonPersistent() }
+            websiteDataStoreProvider: { _ in .nonPersistent() }
         ) { _ in
             _ = loadCounter.next()
             return T3PreparedWebViewEndpoint(
@@ -1654,7 +1681,7 @@ struct T3CodeInventoryTests {
             selection: selection,
             hostKey: "reselect-\(UUID().uuidString)",
             title: "Reselect Thread",
-            websiteDataStoreProvider: { .nonPersistent() }
+            websiteDataStoreProvider: { _ in .nonPersistent() }
         ) { _ in
             _ = reselectCounter.next()
             return T3PreparedWebViewEndpoint(
@@ -1923,7 +1950,7 @@ struct T3CodeInventoryTests {
                     )
                 },
                 usesWebKitCookieStore: true,
-                websiteDataStoreProvider: { webKitStore }
+                websiteDataStoreProvider: { _ in webKitStore }
             )
         }
 
@@ -2023,6 +2050,438 @@ struct T3CodeInventoryTests {
         let cookiesAfterLegacy = await allWebKitCookies()
         #expect(!cookiesAfterLegacy.contains(where: { $0.value == "secret-cookie-A" }))
         #expect(cookiesAfterLegacy.contains(where: { $0.value == "secret-cookie-B2" }))
+    }
+
+    @Test(
+        "Isolates WebKit storage by route and environment and tears down retained views so persistent requests cannot leak replacement cookies"
+    )
+    @MainActor
+    func isolatesWebKitStorageByRouteAndEnvironmentSoPersistentRequestsCannotLeakReplacementCookies(
+    )
+        async throws {
+        let serverA = try FakeT3BackendServer(
+            environmentID: "env-A",
+            threadID: "thread-A",
+            title: "Host A Thread",
+            expectedToken: "token-A",
+            cookieValue: "secret-cookie-A"
+        )
+        defer { serverA.stop() }
+        let serverB1 = try FakeT3BackendServer(
+            environmentID: "env-B",
+            threadID: "thread-B",
+            title: "Host B Thread",
+            expectedToken: "token-B",
+            cookieValue: "secret-cookie-B"
+        )
+        defer { serverB1.stop() }
+        // Second local forwarding port for the exact same Host B (route-B + env-B).
+        let serverB2 = try FakeT3BackendServer(
+            environmentID: "env-B",
+            threadID: "thread-B",
+            title: "Host B Thread",
+            expectedToken: "token-B",
+            cookieValue: "secret-cookie-B"
+        )
+        defer { serverB2.stop() }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("t3-webkit-isolation-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cookieStore = T3CodeSessionCookieStore(
+            fileURL: tempDir.appendingPathComponent("t3-sessions.json")
+        )
+
+        var storesByID: [UUID: WKWebsiteDataStore] = [:]
+        let storeProvider: @MainActor @Sendable (UUID) -> WKWebsiteDataStore = { id in
+            if let existing = storesByID[id] {
+                return existing
+            }
+            let created = WKWebsiteDataStore.nonPersistent()
+            storesByID[id] = created
+            return created
+        }
+
+        let aliasHostInfo = SSHHostInfo(user: nil, hostname: "repoint-webkit-box", port: nil)
+        let host = CommandHost.ssh(aliasHostInfo)
+        let destKey = T3CodeSSHTunnel.destinationKey(for: aliasHostInfo)
+        let activeRoute = LockedBox("route-A")
+        let pairCounts = LockedBox<[String: Int]>([:])
+        let openCounts = LockedBox<[String: Int]>([:])
+
+        let tunnelA = FakeSSHTunnel(
+            destinationKey: destKey,
+            routeIdentity: "route-A",
+            remotePort: 3773,
+            localOrigin: serverA.origin
+        )
+        let tunnelB1 = FakeSSHTunnel(
+            destinationKey: destKey,
+            routeIdentity: "route-B",
+            remotePort: 3773,
+            localOrigin: serverB1.origin
+        )
+        let tunnelB2 = FakeSSHTunnel(
+            destinationKey: destKey,
+            routeIdentity: "route-B",
+            remotePort: 3773,
+            localOrigin: serverB2.origin
+        )
+
+        let lease = KwtSSHCommandLease { _ in
+            let route = activeRoute.get()
+            return KwtSSHConnection(
+                arguments: ["-S", "/tmp/fake-\(route).sock"],
+                routeIdentity: route,
+                generation: 1
+            )
+        }
+        let runner = AccountCommandRunner { _, arguments, _, _ in
+            let route = activeRoute.get()
+            let cmd = arguments.last ?? ""
+            if cmd.contains("server-runtime.json") {
+                return AccountCommandOutput(
+                    status: 0,
+                    stdout: """
+                    \(T3CodeRuntimeProbe.beginMarker)
+                    {"version":1,"pid":202,"host":"127.0.0.1","port":3773,"origin":"http://127.0.0.1:3773"}
+                    \(T3CodeRuntimeProbe.endMarker)
+                    """,
+                    stderr: ""
+                )
+            }
+            if cmd.contains("pair") {
+                pairCounts.modify { $0[route, default: 0] += 1 }
+                let token = route == "route-A" ? "token-A" : "token-B"
+                return AccountCommandOutput(status: 0, stdout: "Token: \(token)\n", stderr: "")
+            }
+            return AccountCommandOutput(status: 1, stdout: "", stderr: "unexpected")
+        }
+
+        let endpoint = T3CodeHostEndpoint(
+            hostKey: "ssh:repoint-webkit-box",
+            commandRunner: runner,
+            commandLease: lease,
+            cookieStore: cookieStore,
+            tunnelOpener: { _, _, expectedRoute, _ in
+                let count = openCounts.modify { counts -> Int in
+                    counts[expectedRoute, default: 0] += 1
+                    return counts[expectedRoute, default: 0]
+                }
+                if expectedRoute == "route-A" {
+                    return tunnelA
+                }
+                return count == 1 ? tunnelB1 : tunnelB2
+            },
+            usesWebKitCookieStore: true,
+            websiteDataStoreProvider: storeProvider
+        )
+
+        let hostID = UUID()
+        let threadA = WorkspaceT3ThreadSelection(
+            hostID: hostID,
+            environmentID: "env-A",
+            threadID: "thread-A"
+        )
+        let threadB = WorkspaceT3ThreadSelection(
+            hostID: hostID,
+            environmentID: "env-B",
+            threadID: "thread-B"
+        )
+
+        let model = T3ThreadWebViewModel(
+            selection: threadA,
+            hostKey: "ssh:repoint-webkit-box",
+            title: "Host A Thread",
+            websiteDataStoreProvider: storeProvider
+        ) { forceRepair, forceRePair in
+            try await endpoint.prepareWebViewLoad(
+                on: host,
+                forceRepair: forceRepair,
+                forceRePair: forceRePair
+            )
+        }
+        defer { model.shutdown() }
+
+        // 1. Load Host A's page and wait for its persistent /poll loop to send A's cookie.
+        model.ensureLoaded()
+        let pollDeadline = Date().addingTimeInterval(10.0)
+        while Date() < pollDeadline,
+              model.loadState != .ready
+              || !serverA.receivedPollCookies.contains(where: { $0.contains("secret-cookie-A") }) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(model.loadState == .ready)
+        let webViewA = try #require(model.webView)
+        #expect(serverA.receivedPollCookies.contains(where: { $0.contains("secret-cookie-A") }))
+
+        // 2. Repoint SSH alias A -> B while serverA remains reachable (simulating another
+        //    terminal retaining A's SSH connection). Even BEFORE model reconciles, preparing
+        //    Host B installs B's cookie only into B's distinct route+env WKWebsiteDataStore.
+        activeRoute.set("route-B")
+        let preparedB1 = try await endpoint.prepareWebViewLoad(on: host, forceRepair: false)
+        #expect(preparedB1.environmentID == "env-B")
+        #expect(pairCounts.get()["route-B"] == 1)
+
+        // Let Host A's still-loaded page run several persistent /poll intervals.
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(
+            !serverA.receivedCookies.contains(where: { $0.contains("secret-cookie-B") }),
+            "Persistent requests from Host A's page must never receive Host B's session cookie"
+        )
+
+        // 3. Reconciling model against Host B tears down A's retained WKWebView immediately
+        //    instead of keeping A's page alive behind the environment-changed error overlay.
+        model.reconcileServerOrigin(
+            preparedB1.origin,
+            hostJustRecovered: false,
+            discoveredEnvironmentID: "env-B"
+        )
+        #expect(model.webView == nil)
+        if case .failed = model.loadState {
+            // Expected environment-mismatch error with torn-down WebView.
+        } else {
+            Issue.record("Expected environment-changed failure, got \(model.loadState)")
+        }
+
+        // 4. Navigating to a Host B thread recreates a fresh WKWebView backed by B's isolated
+        // store.
+        model.navigate(to: threadB, title: "Host B Thread")
+        let readyBDeadline = Date().addingTimeInterval(10.0)
+        while Date() < readyBDeadline,
+              model.loadState != .ready
+              || !serverB1.receivedPollCookies.contains(where: { $0.contains("secret-cookie-B") }) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(model.loadState == .ready)
+        let webViewB = try #require(model.webView)
+        #expect(webViewB !== webViewA)
+        #expect(!serverA.receivedCookies.contains(where: { $0.contains("secret-cookie-B") }))
+
+        // 5. Replacing ONLY the local forwarding port on Host B preserves both the
+        //    WKWebsiteDataStore identifier and cookie reuse without re-pairing.
+        tunnelB1.setReachable(false)
+        let preparedB2 = try await endpoint.prepareWebViewLoad(on: host, forceRepair: true)
+        #expect(preparedB2.origin == serverB2.origin)
+        #expect(preparedB2.dataStoreIdentifier == preparedB1.dataStoreIdentifier)
+        #expect(pairCounts.get()["route-B"] == 1)
+    }
+
+    @Test("Stale discovery failure on an old tunnel does not cancel a newer replacement tunnel")
+    func staleDiscoveryTimeoutDoesNotCancelNewerReplacementTunnel() async throws {
+        let slowFailingServer = try FakeT3BackendServer(
+            environmentID: "env-1",
+            threadID: "thread-1",
+            title: "Thread 1",
+            expectedToken: "token-1",
+            cookieValue: "cookie-1",
+            delayedEnvironmentFailMilliseconds: 350
+        )
+        defer { slowFailingServer.stop() }
+        let healthyServer = try FakeT3BackendServer(
+            environmentID: "env-1",
+            threadID: "thread-1",
+            title: "Thread 1",
+            expectedToken: "token-1",
+            cookieValue: "cookie-1"
+        )
+        defer { healthyServer.stop() }
+
+        let hostInfo = SSHHostInfo(user: nil, hostname: "overlap-box", port: nil)
+        let host = CommandHost.ssh(hostInfo)
+        let destKey = T3CodeSSHTunnel.destinationKey(for: hostInfo)
+
+        let tunnel1 = FakeSSHTunnel(
+            destinationKey: destKey,
+            routeIdentity: "route-overlap",
+            remotePort: 3773,
+            localOrigin: slowFailingServer.origin
+        )
+        let tunnel2 = FakeSSHTunnel(
+            destinationKey: destKey,
+            routeIdentity: "route-overlap",
+            remotePort: 3773,
+            localOrigin: healthyServer.origin
+        )
+        let openCount = LockedBox(0)
+
+        let lease = KwtSSHCommandLease { _ in
+            KwtSSHConnection(
+                arguments: ["-S", "/tmp/fake-overlap.sock"],
+                routeIdentity: "route-overlap",
+                generation: 1
+            )
+        }
+        let runner = AccountCommandRunner { _, arguments, _, _ in
+            let cmd = arguments.last ?? ""
+            if cmd.contains("server-runtime.json") {
+                return AccountCommandOutput(
+                    status: 0,
+                    stdout: """
+                    \(T3CodeRuntimeProbe.beginMarker)
+                    {"version":1,"pid":303,"host":"127.0.0.1","port":3773,"origin":"http://127.0.0.1:3773"}
+                    \(T3CodeRuntimeProbe.endMarker)
+                    """,
+                    stderr: ""
+                )
+            }
+            if cmd.contains("pair") {
+                return AccountCommandOutput(status: 0, stdout: "Token: token-1\n", stderr: "")
+            }
+            return AccountCommandOutput(status: 1, stdout: "", stderr: "unexpected")
+        }
+
+        let cookieFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("t3-overlap-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: cookieFile) }
+
+        let endpoint = T3CodeHostEndpoint(
+            hostKey: "ssh:overlap-box",
+            commandRunner: runner,
+            commandLease: lease,
+            cookieStore: T3CodeSessionCookieStore(fileURL: cookieFile),
+            tunnelOpener: { _, _, _, _ in
+                let call = openCount.modify { count -> Int in
+                    count += 1
+                    return count
+                }
+                return call == 1 ? tunnel1 : tunnel2
+            },
+            usesWebKitCookieStore: false
+        )
+
+        // Window 1 opens tunnel1 and blocks inside fetchEnvironmentDescriptor (350ms -> 503).
+        let window1Task = Task { await endpoint.discoverThreads(on: host) }
+        let openDeadline = Date().addingTimeInterval(3.0)
+        while Date() < openDeadline, openCount.get() < 1 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(openCount.get() == 1)
+
+        // While Window 1 is still waiting on tunnel1, tunnel1 becomes unreachable and
+        // Window 2 replaces it with healthy tunnel2.
+        tunnel1.setReachable(false)
+        let window2Result = await endpoint.discoverThreads(on: host)
+        guard case let .available(threads2, _) = window2Result else {
+            Issue.record("Expected Window 2 replacement to succeed, got \(window2Result)")
+            return
+        }
+        #expect(threads2.map(\.threadID) == ["thread-1"])
+        #expect(openCount.get() == 2)
+
+        // Now wait for Window 1's stale environment probe on tunnel1 to fail.
+        let window1Result = await window1Task.value
+        if case .failure = window1Result {
+            // Expected failure for Window 1's stale tunnel1 probe.
+        } else {
+            Issue.record("Expected Window 1 stale probe to fail, got \(window1Result)")
+        }
+
+        // Window 1's failure must NOT have stopped Window 2's live replacement tunnel2.
+        #expect(tunnel2.stopCount == 0)
+        let followUp = await endpoint.discoverThreads(on: host)
+        guard case let .available(threadsFollowUp, _) = followUp else {
+            Issue.record("Expected follow-up discovery to reuse tunnel2, got \(followUp)")
+            return
+        }
+        #expect(threadsFollowUp.map(\.threadID) == ["thread-1"])
+        #expect(openCount.get() == 2)
+        #expect(tunnel2.stopCount == 0)
+    }
+
+    @Test(
+        "Cancelling the initiating caller does not cancel shared authentication for remaining callers"
+    )
+    func cancellingInitiatingAuthCallerDoesNotCancelSharedAuthenticationForRemainingCallers()
+        async throws {
+        let server = try FakeT3BackendServer(
+            environmentID: "env-auth",
+            threadID: "thread-auth",
+            title: "Auth Thread",
+            expectedToken: "token-auth",
+            cookieValue: "cookie-auth"
+        )
+        defer { server.stop() }
+
+        let hostInfo = SSHHostInfo(user: nil, hostname: "shared-auth-box", port: nil)
+        let host = CommandHost.ssh(hostInfo)
+        let destKey = T3CodeSSHTunnel.destinationKey(for: hostInfo)
+        let tunnel = FakeSSHTunnel(
+            destinationKey: destKey,
+            routeIdentity: "route-auth",
+            remotePort: 3773,
+            localOrigin: server.origin
+        )
+        let pairStarted = LockedBox(false)
+        let pairCount = LockedBox(0)
+
+        let lease = KwtSSHCommandLease { _ in
+            KwtSSHConnection(
+                arguments: ["-S", "/tmp/fake-auth.sock"],
+                routeIdentity: "route-auth",
+                generation: 1
+            )
+        }
+        let runner = AccountCommandRunner { _, arguments, _, _ in
+            let cmd = arguments.last ?? ""
+            if cmd.contains("server-runtime.json") {
+                return AccountCommandOutput(
+                    status: 0,
+                    stdout: """
+                    \(T3CodeRuntimeProbe.beginMarker)
+                    {"version":1,"pid":404,"host":"127.0.0.1","port":3773,"origin":"http://127.0.0.1:3773"}
+                    \(T3CodeRuntimeProbe.endMarker)
+                    """,
+                    stderr: ""
+                )
+            }
+            if cmd.contains("pair") {
+                pairCount.modify { $0 += 1 }
+                pairStarted.set(true)
+                Thread.sleep(forTimeInterval: 0.25)
+                return AccountCommandOutput(status: 0, stdout: "Token: token-auth\n", stderr: "")
+            }
+            return AccountCommandOutput(status: 1, stdout: "", stderr: "unexpected")
+        }
+
+        let cookieFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("t3-shared-auth-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: cookieFile) }
+
+        let endpoint = T3CodeHostEndpoint(
+            hostKey: "ssh:shared-auth-box",
+            commandRunner: runner,
+            commandLease: lease,
+            cookieStore: T3CodeSessionCookieStore(fileURL: cookieFile),
+            tunnelOpener: { _, _, _, _ in tunnel },
+            usesWebKitCookieStore: false
+        )
+
+        // Start Caller 1 (initiates pairing) and Caller 2 (joins the shared auth flight).
+        let caller1 = Task { await endpoint.discoverThreads(on: host) }
+        let startDeadline = Date().addingTimeInterval(3.0)
+        while Date() < startDeadline, !pairStarted.get() {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(pairStarted.get())
+
+        let caller2 = Task { await endpoint.discoverThreads(on: host) }
+        // Give Caller 2 time to register as a waiter on the in-flight authentication.
+        try await Task.sleep(for: .milliseconds(50))
+
+        // Cancel Caller 1 while pairing is still running; Caller 2 must still succeed.
+        caller1.cancel()
+        let result1 = await caller1.value
+        #expect(result1 == .failure("Cancelled."))
+
+        let result2 = await caller2.value
+        guard case let .available(threads2, _) = result2 else {
+            Issue.record("Expected Caller 2 to succeed after Caller 1 cancelled, got \(result2)")
+            return
+        }
+        #expect(threads2.map(\.threadID) == ["thread-auth"])
+        #expect(pairCount.get() == 1)
     }
 
     @Test("Coalesces concurrent unreachable SSH tunnel replacements into one shared open")
@@ -2405,11 +2864,13 @@ private final class FakeT3BackendServer: @unchecked Sendable {
     private let expectedToken: String
     private let cookieValue: String
     private let omitSessionCookieName: Bool
+    private let delayedEnvironmentFailMilliseconds: Int
     private let queue = DispatchQueue(label: "t3.backend.test.server")
     private let lock = NSLock()
     private var stopped = false
     private var pairingTokens: [String] = []
     private var cookies: [String] = []
+    private var pollCookies: [String] = []
 
     var receivedPairingTokens: [String] {
         lock.withLock { pairingTokens }
@@ -2419,13 +2880,18 @@ private final class FakeT3BackendServer: @unchecked Sendable {
         lock.withLock { cookies }
     }
 
+    var receivedPollCookies: [String] {
+        lock.withLock { pollCookies }
+    }
+
     init(
         environmentID: String,
         threadID: String,
         title: String,
         expectedToken: String,
         cookieValue: String,
-        omitSessionCookieName: Bool = false
+        omitSessionCookieName: Bool = false,
+        delayedEnvironmentFailMilliseconds: Int = 0
     ) throws {
         self.environmentID = environmentID
         self.threadID = threadID
@@ -2433,6 +2899,7 @@ private final class FakeT3BackendServer: @unchecked Sendable {
         self.expectedToken = expectedToken
         self.cookieValue = cookieValue
         self.omitSessionCookieName = omitSessionCookieName
+        self.delayedEnvironmentFailMilliseconds = delayedEnvironmentFailMilliseconds
 
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
@@ -2541,8 +3008,10 @@ private final class FakeT3BackendServer: @unchecked Sendable {
         let requestText = String(data: requestData, encoding: .utf8) ?? ""
         let headerLines = requestText.components(separatedBy: "\r\n\r\n").first?
             .components(separatedBy: "\r\n") ?? []
+        var requestCookieValues: [String] = []
         for line in headerLines where line.lowercased().hasPrefix("cookie:") {
             let value = line.dropFirst("cookie:".count).trimmingCharacters(in: .whitespaces)
+            requestCookieValues.append(value)
             lock.withLock { cookies.append(value) }
         }
         let firstLine = requestText.split(separator: "\r\n", maxSplits: 1).first ?? ""
@@ -2552,8 +3021,30 @@ private final class FakeT3BackendServer: @unchecked Sendable {
 
         let response: String
         if path == "/.well-known/t3/environment" {
-            let body = #"{"environmentId":"\#(environmentID)","orchestrationProtocolVersion":2}"#
-            response = Self.httpResponse(status: "200 OK", body: body)
+            if delayedEnvironmentFailMilliseconds > 0 {
+                Thread.sleep(
+                    forTimeInterval: Double(delayedEnvironmentFailMilliseconds) / 1000.0
+                )
+                response = Self.httpResponse(
+                    status: "503 Service Unavailable",
+                    body: #"{"error":"stale tunnel"}"#
+                )
+            } else {
+                let body = #"{"environmentId":"\#(environmentID)","orchestrationProtocolVersion":2}"#
+                response = Self.httpResponse(status: "200 OK", body: body)
+            }
+        } else if path == "/poll" {
+            lock.withLock { pollCookies.append(contentsOf: requestCookieValues) }
+            response = Self.httpResponse(status: "200 OK", body: #"{"ok":true}"#)
+        } else if path == "/\(environmentID)/\(threadID)" {
+            let html = """
+            <!doctype html><html><body><main>\(title)</main><script>
+            const ping = () => fetch("/poll", { credentials: "include" }).catch(() => {});
+            ping();
+            setInterval(ping, 25);
+            </script></body></html>
+            """
+            response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
         } else if path == "/api/auth/session" {
             let authField = omitSessionCookieName
                 ? "{}"
