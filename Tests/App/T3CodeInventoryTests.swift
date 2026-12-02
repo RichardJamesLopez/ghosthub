@@ -129,7 +129,7 @@ struct T3CodeInventoryTests {
     }
 
     @Test(
-        "Filters subagents and settled imports, and orders pinned, active, then recent native threads"
+        "Filters subagents, archived, and settled threads, and orders pinned before active"
     )
     func parsesAndOrdersShellThreads() throws {
         let payload = """
@@ -169,11 +169,29 @@ struct T3CodeInventoryTests {
               "pullRequests": [{"number": 42}]
             },
             {
+              "id": "settled-pinned-1",
+              "projectId": "proj-1",
+              "title": "Pinned but settled thread",
+              "pinnedAt": "2026-12-01T08:00:00Z",
+              "settledAt": "2026-12-01T10:30:00Z",
+              "updatedAt": "2026-12-01T10:30:00Z"
+            },
+            {
+              "id": "active-idle-1",
+              "projectId": "proj-1",
+              "title": "Open PR thread",
+              "activityRunStatus": "completed",
+              "activeOrderKey": "b",
+              "updatedAt": "2026-12-01T10:00:00Z",
+              "pullRequests": [{"number": 42}]
+            },
+            {
               "id": "active-1",
               "projectId": "proj-1",
               "title": "Running investigation",
               "activeRunId": "run-1",
               "activityRunStatus": "running",
+              "activeOrderKey": "a",
               "updatedAt": "2026-12-01T11:00:00Z"
             },
             {
@@ -195,7 +213,7 @@ struct T3CodeInventoryTests {
             serverOrigin: "http://127.0.0.1:3773"
         )
 
-        #expect(parsed.map(\.threadID) == ["pinned-1", "active-1", "settled-native-1"])
+        #expect(parsed.map(\.threadID) == ["pinned-1", "active-1", "active-idle-1"])
         #expect(parsed[0].needsApproval)
         #expect(parsed[0].isPinned)
         #expect(parsed[0].detail == "project-a · needs input")
@@ -203,8 +221,8 @@ struct T3CodeInventoryTests {
         #expect(parsed[1].detail == "project-a · running")
         #expect(!parsed[2].isRunning)
         #expect(parsed[2].pullRequestCount == 1)
-        #expect(parsed[2].isSettled)
-        #expect(parsed[2].detail == "project-a · 1 PR · settled")
+        #expect(!parsed[2].isSettled)
+        #expect(parsed[2].detail == "project-a · 1 PR")
         #expect(parsed[0].threadURL?.absoluteString == "http://127.0.0.1:3773/env-1/pinned-1")
     }
 

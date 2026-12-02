@@ -178,7 +178,6 @@ enum T3CodeRuntimeProbe {
 
 enum T3CodeShellParser {
     static let supportedProtocolVersion = 2
-    static let defaultRecentSettledLimit = 8
 
     /// Non-terminal `OrchestrationV2RunStatus` values from T3 Code contracts.
     /// Terminal statuses (`completed`, `interrupted`, `failed`, `cancelled`,
@@ -259,8 +258,7 @@ enum T3CodeShellParser {
     static func parse(
         data: Data,
         environmentID: String,
-        serverOrigin: String,
-        recentSettledLimit: Int = defaultRecentSettledLimit
+        serverOrigin: String
     ) throws -> [T3ThreadSummary] {
         let snapshot = try JSONDecoder().decode(ShellSnapshot.self, from: data)
         var projectNamesByID: [String: String] = [:]
@@ -276,6 +274,7 @@ enum T3CodeShellParser {
         let eligible = snapshot.threads.filter { thread in
             thread.deletedAt == nil
                 && thread.archivedAt == nil
+                && thread.settledAt == nil
                 && thread.lineage?.parentThreadId == nil
         }
 
@@ -287,22 +286,13 @@ enum T3CodeShellParser {
             }
 
         let active = eligible
-            .filter { $0.pinnedAt == nil && $0.settledAt == nil }
+            .filter { $0.pinnedAt == nil }
             .sorted { lhs, rhs in
                 compareOptionalStringsAscending(lhs.activeOrderKey, rhs.activeOrderKey)
                     ?? ((lhs.updatedAt ?? "") > (rhs.updatedAt ?? ""))
             }
 
-        let recentSettled = eligible
-            .filter {
-                $0.pinnedAt == nil
-                    && $0.settledAt != nil
-                    && !$0.id.hasPrefix("import:")
-            }
-            .sorted { ($0.updatedAt ?? "") > ($1.updatedAt ?? "") }
-            .prefix(max(0, recentSettledLimit))
-
-        let ordered = pinned + active + Array(recentSettled)
+        let ordered = pinned + active
         return ordered.map { thread in
             let prCount = max(
                 thread.pullRequests?.count ?? 0,

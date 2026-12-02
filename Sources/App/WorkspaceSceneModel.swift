@@ -17243,9 +17243,9 @@ extension WorkspaceSceneModel {
     ) {
         switch result {
         case let .available(threads):
-            // A watched thread may settle or age out of the sidebar's recent
-            // settled cap while still open on the server, so never close an
-            // active thread view merely because its row left the list.
+            // A watched thread may settle while still open on the server, so
+            // never close an active thread view merely because its row left
+            // the sidebar list.
             t3ThreadsByHost[hostID] = threads
             t3ThreadFreshHostIDs.insert(hostID)
         case .unavailable:
@@ -17254,8 +17254,12 @@ extension WorkspaceSceneModel {
             if let active = activeT3ThreadSelection, active.hostID == hostID {
                 closeT3Thread(active)
             }
-        case .failure:
+        case let .failure(message):
             // Keep the last thread listing and active view across a transient failure.
+            AppLogger.shared.warn(
+                "T3 Code discovery failed for host \(hostID): \(message)",
+                context: "t3code"
+            )
             t3ThreadFreshHostIDs.insert(hostID)
         }
         applyRuntimeInventoryOverlayIfNeeded(hostID: hostID)
