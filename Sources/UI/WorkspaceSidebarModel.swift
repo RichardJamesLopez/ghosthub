@@ -422,14 +422,17 @@ public struct WorkspaceSidebarRow: Equatable, Identifiable, Sendable {
     public var savedTmuxSessionIsRestoring: Bool
     /// Agents a restart cut short mid-turn in the saved session.
     public var savedTmuxSessionInterrupted: [String]
+    /// Whether a watched T3 Code thread's host or T3 server is currently offline.
+    public var t3ThreadIsOffline: Bool
 
     public var id: WorkspaceNavigationTarget { target }
 
-    /// A stopped Herdr session or a saved tmux session: shown dimmed after
-    /// the running sessions, skipped by sibling navigation, and brought
-    /// back rather than attached when opened.
+    /// A stopped Herdr session, saved tmux session, or offline watched T3
+    /// thread: shown dimmed and skipped by sibling navigation.
     public var isInactive: Bool {
-        herdrSessionState == .stopped || savedTmuxSessionID != nil
+        herdrSessionState == .stopped
+            || savedTmuxSessionID != nil
+            || t3ThreadIsOffline
     }
 
     /// The quiet word after an inactive session's name.
@@ -439,6 +442,9 @@ public struct WorkspaceSidebarRow: Equatable, Identifiable, Sendable {
                 return "restoring…"
             }
             return savedTmuxSessionInterrupted.isEmpty ? "saved" : "interrupted"
+        }
+        if t3ThreadIsOffline {
+            return "offline"
         }
         return herdrSessionState == .stopped ? "stopped" : nil
     }
@@ -529,7 +535,8 @@ public struct WorkspaceSidebarRow: Equatable, Identifiable, Sendable {
         herdrSessionIsDefault: Bool? = nil,
         savedTmuxSessionID: String? = nil,
         savedTmuxSessionIsRestoring: Bool = false,
-        savedTmuxSessionInterrupted: [String] = []
+        savedTmuxSessionInterrupted: [String] = [],
+        t3ThreadIsOffline: Bool = false
     ) {
         self.target = target
         self.icon = icon
@@ -544,6 +551,7 @@ public struct WorkspaceSidebarRow: Equatable, Identifiable, Sendable {
         self.savedTmuxSessionID = savedTmuxSessionID
         self.savedTmuxSessionIsRestoring = savedTmuxSessionIsRestoring
         self.savedTmuxSessionInterrupted = savedTmuxSessionInterrupted
+        self.t3ThreadIsOffline = t3ThreadIsOffline
     }
 }
 
@@ -1088,8 +1096,9 @@ public enum WorkspaceSidebarModel {
             ),
             icon: .t3Thread,
             title: thread.title,
-            subtitle: thread.detail,
-            sessionIsRunning: thread.isRunning
+            subtitle: thread.isOffline ? thread.projectName : thread.detail,
+            sessionIsRunning: thread.isRunning,
+            t3ThreadIsOffline: thread.isOffline
         )
     }
 

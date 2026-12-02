@@ -807,6 +807,14 @@ struct WorkspaceWindow: View {
                 sceneModel.activeBackendTerminalSelection,
                 activeT3Thread:
                 sceneModel.activeT3ThreadSelection,
+                isT3FinderAvailable:
+                sceneModel.isT3FinderAvailable,
+                t3FinderCatalogs:
+                sceneModel.t3FinderCatalogs,
+                watchedT3Threads:
+                sceneModel.watchedT3Threads,
+                unwatchedT3AttentionCount:
+                sceneModel.unwatchedT3AttentionCount,
                 pendingHerdrSessions:
                 sceneModel.pendingHerdrSessionSelections,
                 sessionConnectionRecoveryRequest:
@@ -1092,6 +1100,21 @@ struct WorkspaceWindow: View {
                 openT3Thread: { [sceneModel] selection in
                     sceneModel.openT3Thread(selection)
                 },
+                openT3ThreadWithSummary: { [sceneModel] selection, summary in
+                    sceneModel.openT3Thread(selection, fallbackSummary: summary)
+                },
+                openT3ThreadInNewWindow: { [sceneModel] selection, summary in
+                    sceneModel.openT3ThreadInNewWindow(
+                        selection,
+                        fallbackSummary: summary
+                    )
+                },
+                removeWatchedT3Thread: { [sceneModel] selection in
+                    sceneModel.removeWatchedT3Thread(selection)
+                },
+                searchT3ThreadsOnServers: { [sceneModel] query in
+                    await sceneModel.searchT3ThreadsOnServers(query: query)
+                },
                 closeT3Thread: { [sceneModel] selection in
                     sceneModel.closeT3Thread(selection)
                 },
@@ -1340,6 +1363,12 @@ struct WorkspaceWindow: View {
                     sceneModel.isCommandPalettePresented = $0
                 }
             ),
+            isT3ThreadFinderPresented: Binding(
+                get: { sceneModel.isT3ThreadFinderPresented },
+                set: {
+                    sceneModel.isT3ThreadFinderPresented = $0
+                }
+            ),
             isLogViewerPresented: Binding(
                 get: { sceneModel.isLogViewerPresented },
                 set: { sceneModel.isLogViewerPresented = $0 }
@@ -1549,6 +1578,7 @@ struct WorkspaceWindow: View {
             }
         }
         .onAppear {
+            sceneModel.openWorkspaceWindowHandler = openRelaunchWindow
             #if canImport(AppKit)
             switch updateRelaunchRestorer.registerScene(
                 id: updateRelaunchSceneID,

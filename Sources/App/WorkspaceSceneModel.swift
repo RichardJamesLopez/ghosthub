@@ -250,12 +250,22 @@ final class WorkspaceSceneModel: ObservableObject {
     // of this file.
     private var backendTerminalsByHost: [UUID: [BackendTerminalSummary]] = [:]
     private var t3ThreadsByHost: [UUID: [T3ThreadSummary]] = [:]
+    private var t3CatalogByHost: [UUID: [T3ThreadSummary]] = [:]
+    private var t3AvailableHostIDs: Set<UUID> = []
     private var t3ThreadFreshHostIDs: Set<UUID> = []
     private var t3CodeDiscoveryGeneration = 0
     private var t3CodeDiscoveryTask: Task<Void, Never>?
     private var t3CodeDiscoveryTargets: [UUID: CommandHost] = [:]
     private let t3CodeDiscovery: @Sendable (_ hostKey: String, _ host: CommandHost) async
         -> T3CodeDiscoveryResult
+    private let t3CodeServerSearch: @Sendable (
+        _ query: String,
+        _ targets: [(hostID: UUID, hostKey: String, hostName: String)]
+    ) async -> [T3ServerSearchHit]
+    private let t3WatchlistStore: T3CodeWatchlistStore
+    private var t3WatchlistObserver: NSObjectProtocol?
+    private(set) var watchedT3Threads: [WatchedT3Thread] = []
+    var openWorkspaceWindowHandler: ((WorkspaceWindowState) -> Void)?
     /// Whether each host's last Rex listing found a running server.
     private var rexAvailabilityByHost: [UUID: Bool] = [:]
     private var backendTerminalDiscoveryFailuresByHost: [UUID: String] = [:]
@@ -977,6 +987,15 @@ final class WorkspaceSceneModel: ObservableObject {
             objectWillChange.send()
         }
     }
+    var isT3ThreadFinderPresented = false {
+        didSet {
+            guard oldValue != isT3ThreadFinderPresented else { return }
+            objectWillChange.send()
+            if isT3ThreadFinderPresented {
+                refreshT3CodeDiscoveryNow()
+            }
+        }
+    }
     var isLogViewerPresented = false {
         didSet {
             guard oldValue != isLogViewerPresented else { return }
@@ -1518,6 +1537,16 @@ final class WorkspaceSceneModel: ObservableObject {
                 hostKey, host in
                 await T3CodeHostEndpointManager.shared.discoverThreads(hostKey: hostKey, on: host)
             },
+        t3CodeServerSearch: @escaping @Sendable (
+            _ query: String,
+            _ targets: [(hostID: UUID, hostKey: String, hostName: String)]
+        ) async -> [T3ServerSearchHit] = { query, targets in
+            await T3CodeHostEndpointManager.shared.searchThreads(
+                query: query,
+                targets: targets
+            )
+        },
+        t3WatchlistStore: T3CodeWatchlistStore = .shared,
         backendTerminalValidationDiscovery:
         @escaping BackendTerminalValidationDiscovery = { host, kind, arguments in
             await BlockingTask.run(priority: .userInitiated) {
@@ -1764,6 +1793,9 @@ final class WorkspaceSceneModel: ObservableObject {
         self.savedTmuxSessionRestores = savedTmuxSessionRestores
         self.backendTerminalDiscovery = backendTerminalDiscovery
         self.t3CodeDiscovery = t3CodeDiscovery
+        self.t3CodeServerSearch = t3CodeServerSearch
+        self.t3WatchlistStore = t3WatchlistStore
+        watchedT3Threads = t3WatchlistStore.allWatched()
         self.backendTerminalValidationDiscovery = backendTerminalValidationDiscovery
         self.rexWindowCreation = rexWindowCreation
         self.zellijSessionValidationDiscovery =
@@ -2128,6 +2160,9 @@ final class WorkspaceSceneModel: ObservableObject {
             .objectWillChange.sink { [weak self] _ in
                 self?.objectWillChange.send()
             }
+        observeT3WatchlistChanges()
+        rebuildWatchedT3ThreadsByHost()
+        applyRuntimeInventoryOverlayIfNeeded()
         terminalColorsCancellable = (terminalColorsPublisher
             ?? terminalRuntime.$resolvedTerminalColorsBySurface
             .eraseToAnyPublisher())
@@ -2946,6 +2981,10 @@ final class WorkspaceSceneModel: ObservableObject {
         backendTerminalDiscoveryTask?.cancel()
         t3CodeDiscoveryTask?.cancel()
         t3CodeDiscoveryTask = nil
+        if let t3WatchlistObserver {
+            NotificationCenter.default.removeObserver(t3WatchlistObserver)
+            self.t3WatchlistObserver = nil
+        }
         backendTerminalRestorationTask?.cancel()
         backendTerminalReconnectSupervisor.cancel()
         activeBackendTerminalSelection = nil
@@ -4480,9 +4519,11 @@ final class WorkspaceSceneModel: ObservableObject {
         backendTerminalsByHost = backendTerminalsByHost.filter {
             retainedHerdrHostIDs.contains($0.key)
         }
-        t3ThreadsByHost = t3ThreadsByHost.filter {
+        t3CatalogByHost = t3CatalogByHost.filter {
             retainedHerdrHostIDs.contains($0.key)
         }
+        t3AvailableHostIDs.formIntersection(retainedHerdrHostIDs)
+        rebuildWatchedT3ThreadsByHost()
         rexAvailabilityByHost = rexAvailabilityByHost.filter {
             retainedHerdrHostIDs.contains($0.key)
         }
@@ -17191,6 +17232,109 @@ extension WorkspaceSceneModel {
 }
 
 extension WorkspaceSceneModel {
+    private func observeT3WatchlistChanges() {
+        let store = t3WatchlistStore
+        t3WatchlistObserver = NotificationCenter.default.addObserver(
+            forName: .ghosthubT3WatchlistDidChange,
+            object: store,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isShutDown else { return }
+                self.watchedT3Threads = self.t3WatchlistStore.allWatched()
+                self.rebuildWatchedT3ThreadsByHost()
+                self.applyRuntimeInventoryOverlayIfNeeded()
+                self.updateWorkspaceInventoryState()
+                self.objectWillChange.send()
+            }
+        }
+    }
+
+    private func resolvedT3HostKey(for hostID: UUID) -> String {
+        if let host = snapshot.host(id: hostID) {
+            let trimmed = host.configKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+            if host.kind == .selfHost {
+                return "local"
+            }
+        }
+        if inventoryHosts[hostID] == .local || hostID == localHostID {
+            return "local"
+        }
+        return hostID.uuidString
+    }
+
+    private func rebuildWatchedT3ThreadsByHost() {
+        var projected: [UUID: [T3ThreadSummary]] = [:]
+        for host in snapshot.hosts {
+            let hostKey = resolvedT3HostKey(for: host.id)
+            let watchedForHost = watchedT3Threads.filter { $0.hostKey == hostKey }
+            guard !watchedForHost.isEmpty else { continue }
+            let catalog = t3CatalogByHost[host.id] ?? []
+            let liveByIdentity = Dictionary(
+                catalog.map { ("\($0.environmentID)|\($0.threadID)", $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+            let hostOnline = t3AvailableHostIDs.contains(host.id)
+            projected[host.id] = watchedForHost.map { entry in
+                let live = liveByIdentity["\(entry.environmentID)|\(entry.threadID)"]
+                return entry.sidebarSummary(liveMatch: live, hostIsOnline: hostOnline)
+            }
+        }
+        t3ThreadsByHost = projected
+    }
+
+    var isT3FinderAvailable: Bool {
+        !t3AvailableHostIDs.isEmpty || !watchedT3Threads.isEmpty
+    }
+
+    var canCloseActiveT3Thread: Bool {
+        activeT3ThreadSelection != nil
+    }
+
+    var t3FinderCatalogs: [T3ThreadFinderModel.HostCatalog] {
+        snapshot.hosts.compactMap { host in
+            guard let commandHost = CommandHostResolver.resolve(host),
+                  T3CodeHostEndpoint.supports(commandHost)
+            else {
+                return nil
+            }
+            let hostKey = resolvedT3HostKey(for: host.id)
+            let isOnline = t3AvailableHostIDs.contains(host.id)
+            let threads = t3CatalogByHost[host.id] ?? []
+            let hasWatches = watchedT3Threads.contains { $0.hostKey == hostKey }
+            guard isOnline || hasWatches else { return nil }
+            return T3ThreadFinderModel.HostCatalog(
+                hostID: host.id,
+                hostKey: hostKey,
+                hostName: host.name,
+                threads: threads,
+                isOnline: isOnline
+            )
+        }
+    }
+
+    var unwatchedT3AttentionCount: Int {
+        T3ThreadFinderModel.unwatchedAttentionCount(
+            catalogs: t3FinderCatalogs,
+            watched: watchedT3Threads
+        )
+    }
+
+    func refreshT3CodeDiscoveryNow() {
+        scheduleT3CodeDiscovery(restarting: true)
+    }
+
+    func searchT3ThreadsOnServers(query: String) async -> [T3ServerSearchHit] {
+        let targets = t3FinderCatalogs
+            .filter(\.isOnline)
+            .map { (hostID: $0.hostID, hostKey: $0.hostKey, hostName: $0.hostName) }
+        guard !targets.isEmpty else { return [] }
+        return await t3CodeServerSearch(query, targets)
+    }
+
     private func scheduleT3CodeDiscovery(restarting: Bool = false) {
         guard !isShutDown, herdrDiscoveryEnabled else { return }
         let targets = inventoryHosts.filter {
@@ -17207,10 +17351,8 @@ extension WorkspaceSceneModel {
         t3CodeDiscoveryTargets = targets
 
         var hostKeysByID: [UUID: String] = [:]
-        for (hostID, host) in targets {
-            let key = snapshot.host(id: hostID)?.configKey
-                ?? (host == .local ? "local" : hostID.uuidString)
-            hostKeysByID[hostID] = key
+        for (hostID, _) in targets {
+            hostKeysByID[hostID] = resolvedT3HostKey(for: hostID)
         }
         let discovery = t3CodeDiscovery
         t3CodeDiscoveryTask = Task { [weak self] in
@@ -17243,38 +17385,108 @@ extension WorkspaceSceneModel {
     ) {
         switch result {
         case let .available(threads):
-            // A watched thread may settle while still open on the server, so
-            // never close an active thread view merely because its row left
-            // the sidebar list.
-            t3ThreadsByHost[hostID] = threads
+            t3CatalogByHost[hostID] = threads
+            t3AvailableHostIDs.insert(hostID)
             t3ThreadFreshHostIDs.insert(hostID)
-        case .unavailable:
-            t3ThreadsByHost[hostID] = []
-            t3ThreadFreshHostIDs.insert(hostID)
-            if let active = activeT3ThreadSelection, active.hostID == hostID {
-                closeT3Thread(active)
+            t3WatchlistStore.refreshMetadata(
+                forHostKey: resolvedT3HostKey(for: hostID),
+                from: threads
+            )
+            // If an active remote T3 thread webview is open and this host's SSH
+            // tunnel reconnected on a new loopback port, reload it seamlessly.
+            if let active = activeT3ThreadSelection,
+               active.hostID == hostID,
+               let originString = threads.first?.serverOrigin,
+               let newOrigin = URL(string: originString) {
+                t3ThreadWebViewModel?.reconcileServerOrigin(newOrigin)
             }
+        case .unavailable:
+            t3CatalogByHost[hostID] = []
+            t3AvailableHostIDs.remove(hostID)
+            t3ThreadFreshHostIDs.insert(hostID)
         case let .failure(message):
-            // Keep the last thread listing and active view across a transient failure.
+            // Keep the last thread catalog and active view across a transient failure.
             AppLogger.shared.warn(
                 "T3 Code discovery failed for host \(hostID): \(message)",
                 context: "t3code"
             )
             t3ThreadFreshHostIDs.insert(hostID)
         }
+        rebuildWatchedT3ThreadsByHost()
         applyRuntimeInventoryOverlayIfNeeded(hostID: hostID)
         updateWorkspaceInventoryState()
+        objectWillChange.send()
         attemptPendingRestoration()
+    }
+
+    private func resolveT3Summary(
+        for selection: WorkspaceT3ThreadSelection
+    ) -> T3ThreadSummary? {
+        if let catalogMatch = t3CatalogByHost[selection.hostID]?
+            .first(where: { $0.matches(selection) }) {
+            return catalogMatch
+        }
+        if let sidebarMatch = snapshot.host(id: selection.hostID)?
+            .t3Threads.first(where: { $0.matches(selection) }) {
+            return sidebarMatch
+        }
+        let hostKey = resolvedT3HostKey(for: selection.hostID)
+        if let watched = watchedT3Threads.first(where: {
+            $0.matches(
+                hostKey: hostKey,
+                environmentID: selection.environmentID,
+                threadID: selection.threadID
+            )
+        }) {
+            return watched.sidebarSummary(
+                liveMatch: nil,
+                hostIsOnline: t3AvailableHostIDs.contains(selection.hostID)
+            )
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func recordWatchedT3Thread(
+        _ selection: WorkspaceT3ThreadSelection,
+        fallbackSummary: T3ThreadSummary? = nil
+    ) -> T3ThreadSummary? {
+        let hostKey = resolvedT3HostKey(for: selection.hostID)
+        let resolved = fallbackSummary ?? resolveT3Summary(for: selection)
+        let entry = WatchedT3Thread(
+            hostKey: hostKey,
+            environmentID: selection.environmentID,
+            threadID: selection.threadID,
+            title: resolved?.title ?? selection.threadID,
+            projectName: resolved?.projectName,
+            branch: resolved?.branch,
+            lastOpenedAt: Date()
+        )
+        watchedT3Threads = t3WatchlistStore.watch(entry)
+        rebuildWatchedT3ThreadsByHost()
+        applyRuntimeInventoryOverlayIfNeeded(hostID: selection.hostID)
+        return resolved ?? entry.sidebarSummary(
+            liveMatch: nil,
+            hostIsOnline: t3AvailableHostIDs.contains(selection.hostID)
+        )
     }
 
     func openT3Thread(
         _ selection: WorkspaceT3ThreadSelection,
+        fallbackSummary: T3ThreadSummary? = nil,
         isRestoration: Bool = false
     ) {
         guard !isShutDown else { return }
         if !isRestoration {
             cancelPendingRestoration()
             cancelPendingSessionOpens()
+        }
+        let resolvedSummary = recordWatchedT3Thread(
+            selection,
+            fallbackSummary: fallbackSummary
+        )
+        if self.selection.selectedHostID != selection.hostID {
+            self.selection = WorkspaceSelection(selectedHostID: selection.hostID)
         }
         if activeT3ThreadSelection == selection, t3ThreadWebViewModel?.selection == selection {
             return
@@ -17296,16 +17508,63 @@ extension WorkspaceSceneModel {
 
         activeT3ThreadSelection = selection
         if let host = snapshot.host(id: selection.hostID),
-           let commandHost = CommandHostResolver.resolve(host),
-           let thread = host.t3Threads.first(where: { $0.matches(selection) }) {
-            let hostKey = host.configKey.isEmpty ? host.id.uuidString : host.configKey
+           let commandHost = CommandHostResolver.resolve(host) {
+            let hostKey = resolvedT3HostKey(for: selection.hostID)
             t3ThreadWebViewModel = T3ThreadWebViewModel(
                 selection: selection,
                 hostKey: hostKey,
                 commandHost: commandHost,
-                title: thread.title
+                title: resolvedSummary?.title ?? selection.threadID
             )
         }
+    }
+
+    func openT3ThreadInNewWindow(
+        _ selection: WorkspaceT3ThreadSelection,
+        fallbackSummary: T3ThreadSummary? = nil
+    ) {
+        guard !isShutDown else { return }
+        _ = recordWatchedT3Thread(selection, fallbackSummary: fallbackSummary)
+        let hostKey = resolvedT3HostKey(for: selection.hostID)
+        let state = WorkspaceWindowState(
+            windowID: UUID(),
+            navigation: WorkspaceNavigationDescriptor(hostKey: hostKey),
+            t3Thread: WorkspaceT3ThreadDescriptor(
+                hostKey: hostKey,
+                environmentID: selection.environmentID,
+                threadID: selection.threadID
+            )
+        )
+        if let openWorkspaceWindowHandler {
+            openWorkspaceWindowHandler(state)
+        } else {
+            openT3Thread(selection, fallbackSummary: fallbackSummary)
+        }
+    }
+
+    func removeWatchedT3Thread(
+        _ selection: WorkspaceT3ThreadSelection,
+        closeActiveView: Bool = true
+    ) {
+        let hostKey = resolvedT3HostKey(for: selection.hostID)
+        watchedT3Threads = t3WatchlistStore.remove(
+            hostKey: hostKey,
+            environmentID: selection.environmentID,
+            threadID: selection.threadID
+        )
+        rebuildWatchedT3ThreadsByHost()
+        applyRuntimeInventoryOverlayIfNeeded(hostID: selection.hostID)
+        updateWorkspaceInventoryState()
+
+        if closeActiveView, activeT3ThreadSelection == selection {
+            closeT3Thread(selection)
+        }
+    }
+
+    func closeAndRemoveActiveT3Thread() -> Bool {
+        guard let active = activeT3ThreadSelection else { return false }
+        removeWatchedT3Thread(active, closeActiveView: true)
+        return true
     }
 
     func closeT3Thread(_ selection: WorkspaceT3ThreadSelection) {
@@ -17329,9 +17588,7 @@ extension WorkspaceSceneModel {
         if let model = t3ThreadWebViewModel, model.selection == thread {
             return AnyView(T3ThreadWebView(model: model))
         }
-        guard let commandHost = CommandHostResolver.resolve(host),
-              let summary = host.t3Threads.first(where: { $0.matches(thread) })
-        else {
+        guard let commandHost = CommandHostResolver.resolve(host) else {
             return AnyView(
                 ContentUnavailableView(
                     "T3 Code thread unavailable",
@@ -17339,12 +17596,13 @@ extension WorkspaceSceneModel {
                 )
             )
         }
-        let hostKey = host.configKey.isEmpty ? host.id.uuidString : host.configKey
+        let summary = resolveT3Summary(for: thread)
+        let hostKey = resolvedT3HostKey(for: host.id)
         let model = T3ThreadWebViewModel(
             selection: thread,
             hostKey: hostKey,
             commandHost: commandHost,
-            title: summary.title
+            title: summary?.title ?? thread.threadID
         )
         t3ThreadWebViewModel = model
         return AnyView(T3ThreadWebView(model: model))

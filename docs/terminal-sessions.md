@@ -228,6 +228,51 @@ SSH hosts, never `PATH`). kwt checks `REX_SERVER` or
   `make test-rex REX_BINARY=/absolute/path/to/rex` (on macOS,
   `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex`).
 
+### T3 Code threads
+
+Ghosthub on macOS hosts individual [T3 Code](https://github.com/pingdotgg/t3code)
+threads in embedded `WKWebView` panes, treating each Ghosthub host as an
+independent T3 Code backend (one `T3CodeHostEndpoint` per durable `hostKey`).
+
+- **Identity:** `(hostKey, environmentID, threadID)`. Display titles and
+  ephemeral tunnel ports are never identity.
+- **Discovery and SSH forwarding:** Probes
+  `${T3_HOME:-$HOME/.t3}/userdata/server-runtime.json` on the local Mac or over
+  the host's existing kwt SSH lease, verifying that the recorded PID is alive.
+  For SSH hosts, `T3CodeSSHTunnel` borrows a kwt ControlMaster socket and binds
+  an ephemeral loopback forward with
+  `ssh -S <socket> -O forward -L 127.0.0.1:<local>:127.0.0.1:<remote>`, checks
+  liveness via `GET /.well-known/t3/environment` (pinned to
+  `orchestrationProtocolVersion == 2`), and cancels with `-O cancel` on
+  teardown or quit. Missing or stopped servers are silent.
+- **Pairing and per-host WebKit isolation:** Each host gets a deterministic
+  `WKWebsiteDataStore(forIdentifier:)` UUID derived from `hostKey` so hosts
+  that emit identical cookie names cannot overwrite each other. Session
+  cookies persist in `0600` JSON under `StateHome.resolved()/t3-sessions.json`
+  and are reused across restarts and tunnel port changes. When pairing is
+  needed, Ghosthub resolves `t3` from the versioned runtime directory, Linux
+  `/proc/<pid>/exe`, or `PATH`, mints a 5-minute token via `t3 pair`, and
+  exchanges it at `POST /api/auth/browser-session`.
+- **Explicit watchlist and cross-host Finder:** `GET /api/orchestration/shell`
+  populates each host's full non-deleted, non-archived thread catalog in
+  memory, while the sidebar renders only explicitly watched threads persisted
+  in `StateHome.resolved()/t3-watchlist.json` (`0600`). Watched rows persist
+  across restarts, survive T3 auto-settlement, and remain dimmed (`offline`)
+  when a host is unavailable. The compact **T3** Finder popover
+  (++shift+cmd+t++ or Command Palette) merges all Ghosthub hosts, ranks instant
+  client-side title, project, branch, and host matches from cached snapshots,
+  and fans out debounced `orchestration.searchThreads` WebSocket RPC queries
+  (`ws://127.0.0.1:<port>/ws?orchestrationProtocol=2`) in parallel for
+  full-text message matches.
+- **Webview lifecycle and reconnect:** Loads `/<environmentId>/<threadId>`,
+  hides T3's left sidebar (`chat_thread_sidebar_open = false` plus hiding
+  sidebar/rail/trigger slots), watches KVO `url` changes (including SPA
+  `history.replaceState("/pair")`) to trigger automatic session repair, and
+  reloads automatically via `reconcileServerOrigin(_:)` if a remote host's SSH
+  tunnel reconnects on a new local port. Removing a watched thread (`×`,
+  context menu, or ++shift+cmd+delete++) updates only Ghosthub's watchlist and
+  never settles, archives, or deletes threads in T3 Code.
+
 ## Native Herdr attachment
 
 ### TUI sessions

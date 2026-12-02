@@ -94,6 +94,15 @@ extension WorkspaceSceneModel {
             guard snapshot.host(id: selection.selectedHostID)?
                 .herdrAvailable == true else { return false }
             return postShortcutRequest(action)
+        case .findT3Thread:
+            guard isT3FinderAvailable else { return false }
+            if columnVisibility == .detailOnly {
+                columnVisibility = .all
+            }
+            isT3ThreadFinderPresented = true
+            return true
+        case .closeT3Thread:
+            return closeAndRemoveActiveT3Thread()
         case .find:
             guard let controller = activeTerminalFindController,
                   controller.isAvailable else { return false }
@@ -317,6 +326,12 @@ extension WorkspaceSceneModel {
             if controller.isOpen {
                 actions.insert(.hideFindBar)
             }
+        }
+        if isT3FinderAvailable {
+            actions.insert(.findT3Thread)
+        }
+        if canCloseActiveT3Thread {
+            actions.insert(.closeT3Thread)
         }
         return actions
     }

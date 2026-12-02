@@ -28,6 +28,10 @@ public struct WorkspaceDisplayState {
     public let activeZellijSession: WorkspaceZellijSessionSelection?
     public let activeBackendTerminal: WorkspaceBackendTerminalSelection?
     public let activeT3Thread: WorkspaceT3ThreadSelection?
+    public let isT3FinderAvailable: Bool
+    public let t3FinderCatalogs: [T3ThreadFinderModel.HostCatalog]
+    public let watchedT3Threads: [WatchedT3Thread]
+    public let unwatchedT3AttentionCount: Int
     public let pendingHerdrSessions: Set<WorkspaceHerdrSessionSelection>
     public let sessionConnectionRecoveryRequest:
         SessionConnectionRecoveryRequest?
@@ -59,6 +63,10 @@ public struct WorkspaceDisplayState {
         activeZellijSession: WorkspaceZellijSessionSelection? = nil,
         activeBackendTerminal: WorkspaceBackendTerminalSelection? = nil,
         activeT3Thread: WorkspaceT3ThreadSelection? = nil,
+        isT3FinderAvailable: Bool = false,
+        t3FinderCatalogs: [T3ThreadFinderModel.HostCatalog] = [],
+        watchedT3Threads: [WatchedT3Thread] = [],
+        unwatchedT3AttentionCount: Int = 0,
         pendingHerdrSessions: Set<WorkspaceHerdrSessionSelection> = [],
         sessionConnectionRecoveryRequest:
         SessionConnectionRecoveryRequest? = nil,
@@ -94,6 +102,10 @@ public struct WorkspaceDisplayState {
         self.activeZellijSession = activeZellijSession
         self.activeBackendTerminal = activeBackendTerminal
         self.activeT3Thread = activeT3Thread
+        self.isT3FinderAvailable = isT3FinderAvailable
+        self.t3FinderCatalogs = t3FinderCatalogs
+        self.watchedT3Threads = watchedT3Threads
+        self.unwatchedT3AttentionCount = unwatchedT3AttentionCount
         self.pendingHerdrSessions = pendingHerdrSessions
         self.sessionConnectionRecoveryRequest =
             sessionConnectionRecoveryRequest
@@ -488,6 +500,12 @@ public struct InteractionHandlers {
     public let openBackendTerminal: ((WorkspaceBackendTerminalSelection) async throws -> Void)?
     public let closeBackendTerminal: ((WorkspaceBackendTerminalSelection) -> Void)?
     public let openT3Thread: ((WorkspaceT3ThreadSelection) -> Void)?
+    public let openT3ThreadWithSummary:
+        ((WorkspaceT3ThreadSelection, T3ThreadSummary) -> Void)?
+    public let openT3ThreadInNewWindow:
+        ((WorkspaceT3ThreadSelection, T3ThreadSummary?) -> Void)?
+    public let removeWatchedT3Thread: ((WorkspaceT3ThreadSelection) -> Void)?
+    public let searchT3ThreadsOnServers: T3ThreadFinderPopover.ServerSearchHandler?
     public let closeT3Thread: ((WorkspaceT3ThreadSelection) -> Void)?
     /// Opens a shell in a new Rex session on the host, optionally named,
     /// and returns its window for the sidebar to open.
@@ -619,6 +637,12 @@ public struct InteractionHandlers {
         openBackendTerminal: ((WorkspaceBackendTerminalSelection) async throws -> Void)? = nil,
         closeBackendTerminal: ((WorkspaceBackendTerminalSelection) -> Void)? = nil,
         openT3Thread: ((WorkspaceT3ThreadSelection) -> Void)? = nil,
+        openT3ThreadWithSummary:
+        ((WorkspaceT3ThreadSelection, T3ThreadSummary) -> Void)? = nil,
+        openT3ThreadInNewWindow:
+        ((WorkspaceT3ThreadSelection, T3ThreadSummary?) -> Void)? = nil,
+        removeWatchedT3Thread: ((WorkspaceT3ThreadSelection) -> Void)? = nil,
+        searchT3ThreadsOnServers: T3ThreadFinderPopover.ServerSearchHandler? = nil,
         closeT3Thread: ((WorkspaceT3ThreadSelection) -> Void)? = nil,
         createRexSession:
         ((UUID, String?) async throws -> WorkspaceBackendTerminalSelection)? = nil,
@@ -733,6 +757,10 @@ public struct InteractionHandlers {
         self.openBackendTerminal = openBackendTerminal
         self.closeBackendTerminal = closeBackendTerminal
         self.openT3Thread = openT3Thread
+        self.openT3ThreadWithSummary = openT3ThreadWithSummary
+        self.openT3ThreadInNewWindow = openT3ThreadInNewWindow
+        self.removeWatchedT3Thread = removeWatchedT3Thread
+        self.searchT3ThreadsOnServers = searchT3ThreadsOnServers
         self.closeT3Thread = closeT3Thread
         self.createRexSession = createRexSession
         self.createRexWindow = createRexWindow

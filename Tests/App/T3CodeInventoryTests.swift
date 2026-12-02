@@ -129,7 +129,7 @@ struct T3CodeInventoryTests {
     }
 
     @Test(
-        "Filters subagents, archived, and settled threads, and orders pinned before active"
+        "Parses full thread catalog excluding subagents and archived threads, tagging settled and imported"
     )
     func parsesAndOrdersShellThreads() throws {
         let payload = """
@@ -213,9 +213,17 @@ struct T3CodeInventoryTests {
             serverOrigin: "http://127.0.0.1:3773"
         )
 
-        #expect(parsed.map(\.threadID) == ["pinned-1", "active-1", "active-idle-1"])
+        #expect(parsed.map(\.threadID) == [
+            "pinned-1",
+            "active-1",
+            "active-idle-1",
+            "settled-pinned-1",
+            "settled-native-1",
+            "import:claudeAgent:old-settled",
+        ])
         #expect(parsed[0].needsApproval)
         #expect(parsed[0].isPinned)
+        #expect(!parsed[0].isImported)
         #expect(parsed[0].detail == "project-a · needs input")
         #expect(parsed[1].isRunning)
         #expect(parsed[1].detail == "project-a · running")
@@ -223,6 +231,10 @@ struct T3CodeInventoryTests {
         #expect(parsed[2].pullRequestCount == 1)
         #expect(!parsed[2].isSettled)
         #expect(parsed[2].detail == "project-a · 1 PR")
+        #expect(parsed[4].isSettled)
+        #expect(!parsed[4].isImported)
+        #expect(parsed[5].isSettled)
+        #expect(parsed[5].isImported)
         #expect(parsed[0].threadURL?.absoluteString == "http://127.0.0.1:3773/env-1/pinned-1")
     }
 
@@ -615,6 +627,305 @@ struct T3CodeInventoryTests {
                 presentation: .t3Thread(selection)
             )
         )
+    }
+
+    @Test("Persists watched T3 threads with 0600 permissions and preserves offline rows")
+    func watchlistStorePersistenceAndOfflineProjection() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("t3-watchlist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("t3-watchlist.json")
+        let store = T3CodeWatchlistStore(fileURL: fileURL)
+
+        let entry = WatchedT3Thread(
+            hostKey: "remote-box",
+            environmentID: "env-remote",
+            threadID: "thread-99",
+            title: "Build pipeline investigation",
+            projectName: "acme-app",
+            branch: "fix/ci"
+        )
+        store.watch(entry)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        let reloaded = T3CodeWatchlistStore(fileURL: fileURL)
+        #expect(reloaded.allWatched().count == 1)
+        #expect(reloaded.allWatched()[0].threadID == "thread-99")
+
+        let offlineRow = reloaded.allWatched()[0].sidebarSummary(
+            liveMatch: nil,
+            hostIsOnline: false
+        )
+        #expect(offlineRow.isOffline)
+        #expect(offlineRow.detail == "acme-app · offline")
+
+        let liveSettled = T3ThreadSummary(
+            environmentID: "env-remote",
+            threadID: "thread-99",
+            title: "Build pipeline fixed",
+            projectName: "acme-app",
+            serverOrigin: "http://127.0.0.1:50123",
+            isSettled: true,
+            pullRequestCount: 1
+        )
+        reloaded.refreshMetadata(forHostKey: "remote-box", from: [liveSettled])
+        #expect(reloaded.allWatched()[0].title == "Build pipeline fixed")
+        let onlineRow = reloaded.allWatched()[0].sidebarSummary(
+            liveMatch: liveSettled,
+            hostIsOnline: true
+        )
+        #expect(!onlineRow.isOffline)
+        #expect(onlineRow.isSettled)
+        #expect(onlineRow.detail == "acme-app · 1 PR · settled")
+
+        reloaded.remove(
+            hostKey: "remote-box",
+            environmentID: "env-remote",
+            threadID: "thread-99"
+        )
+        #expect(T3CodeWatchlistStore(fileURL: fileURL).allWatched().isEmpty)
+    }
+
+    @Test(
+        "Finder merges cross-host threads, hides bulk imports by default, and merges server search hits"
+    )
+    func finderRankingAndServerSearchMerge() {
+        let localHostID = UUID()
+        let remoteHostID = UUID()
+
+        let localCatalog = T3ThreadFinderModel.HostCatalog(
+            hostID: localHostID,
+            hostKey: "local",
+            hostName: "laptop",
+            threads: [
+                T3ThreadSummary(
+                    environmentID: "env-local",
+                    threadID: "t-settled-native",
+                    title: "Fix release script",
+                    projectName: "app",
+                    serverOrigin: "http://127.0.0.1:3773",
+                    isSettled: true,
+                    updatedAt: "2026-12-01T12:00:00Z",
+                    isImported: false
+                ),
+                T3ThreadSummary(
+                    environmentID: "env-local",
+                    threadID: "import:claude:noise",
+                    title: "Imported history session",
+                    projectName: "app",
+                    serverOrigin: "http://127.0.0.1:3773",
+                    isSettled: true,
+                    updatedAt: "2026-12-01T13:00:00Z",
+                    isImported: true
+                ),
+            ],
+            isOnline: true
+        )
+        let remoteCatalog = T3ThreadFinderModel.HostCatalog(
+            hostID: remoteHostID,
+            hostKey: "remote-a",
+            hostName: "build-box",
+            threads: [
+                T3ThreadSummary(
+                    environmentID: "env-remote",
+                    threadID: "t-approval",
+                    title: "Deploy staging",
+                    projectName: "infra",
+                    serverOrigin: "http://127.0.0.1:41000",
+                    needsApproval: true,
+                    updatedAt: "2026-12-01T11:00:00Z"
+                ),
+                T3ThreadSummary(
+                    environmentID: "env-remote",
+                    threadID: "t-working",
+                    title: "Refactor parser",
+                    projectName: "core",
+                    serverOrigin: "http://127.0.0.1:41000",
+                    isRunning: true,
+                    updatedAt: "2026-12-01T11:30:00Z"
+                ),
+            ],
+            isOnline: true
+        )
+
+        let watched = [
+            WatchedT3Thread(
+                hostKey: "remote-a",
+                environmentID: "env-remote",
+                threadID: "t-working",
+                title: "Refactor parser"
+            ),
+        ]
+
+        let defaultItems = T3ThreadFinderModel.items(
+            catalogs: [localCatalog, remoteCatalog],
+            watched: watched,
+            query: ""
+        )
+        #expect(defaultItems.map(\.thread.threadID) == [
+            "t-approval",
+            "t-working",
+            "t-settled-native",
+        ])
+        #expect(defaultItems[0].section == .active)
+        #expect(defaultItems[1].isWatched)
+        #expect(defaultItems[2].section == .recent)
+
+        #expect(T3ThreadFinderModel.unwatchedAttentionCount(
+            catalogs: [localCatalog, remoteCatalog],
+            watched: watched
+        ) == 1)
+
+        let importMatches = T3ThreadFinderModel.items(
+            catalogs: [localCatalog, remoteCatalog],
+            watched: watched,
+            query: "imported history"
+        )
+        #expect(importMatches.map(\.thread.threadID) == ["import:claude:noise"])
+
+        let serverHits = [
+            T3ServerSearchHit(
+                hostID: localHostID,
+                hostKey: "local",
+                hostName: "laptop",
+                environmentID: "env-local",
+                threadID: "t-settled-native",
+                snippet: "...updated release checklist...",
+                quality: 0.9,
+                hits: 2
+            ),
+            T3ServerSearchHit(
+                hostID: remoteHostID,
+                hostKey: "remote-a",
+                hostName: "build-box",
+                environmentID: "env-remote",
+                threadID: "t-older-body-hit",
+                title: "Older migration thread",
+                projectName: "core",
+                snippet: "...release checklist ran cleanly...",
+                quality: 0.8,
+                hits: 1
+            ),
+        ]
+        let merged = T3ThreadFinderModel.items(
+            catalogs: [localCatalog, remoteCatalog],
+            watched: watched,
+            query: "release",
+            serverHits: serverHits
+        )
+        #expect(merged.map(\.thread.threadID) == ["t-settled-native", "t-older-body-hit"])
+        #expect(merged[0].matchSnippet == "...updated release checklist...")
+        #expect(merged[1].matchSnippet == "...release checklist ran cleanly...")
+    }
+
+    @Test("Encodes and decodes T3 orchestration.searchThreads WebSocket RPC frames")
+    func encodesAndDecodesSearchRPC() throws {
+        let wsURL = try #require(
+            T3CodeSearchRPC.webSocketURL(forOrigin: URL(string: "http://127.0.0.1:41234")!)
+        )
+        #expect(wsURL.absoluteString == "ws://127.0.0.1:41234/ws?orchestrationProtocol=2")
+
+        let encoded = try #require(
+            T3CodeSearchRPC.encodeSearchRequest(requestID: "req-42", query: "usage", limit: 10)
+        )
+        #expect(encoded.contains("\"orchestration.searchThreads\""))
+        #expect(encoded.contains("\"req-42\""))
+
+        let hostID = UUID()
+        let responseJSON = """
+        {
+          "_tag": "Exit",
+          "requestId": "req-42",
+          "exit": {
+            "_tag": "Success",
+            "value": {
+              "matches": [
+                {
+                  "threadId": "thread-1",
+                  "projectId": "proj-1",
+                  "snippet": "...usage pane is slow...",
+                  "messageCreatedAt": "2026-12-01T10:00:00Z",
+                  "quality": 1.0,
+                  "hits": 3
+                }
+              ],
+              "threads": [
+                {"id": "thread-1", "projectId": "proj-1", "title": "Usage pane investigation"}
+              ]
+            }
+          }
+        }
+        """
+
+        #expect(T3CodeSearchRPC.decodeSearchResponse(
+            data: Data(responseJSON.utf8),
+            expectedRequestID: "other-req",
+            hostID: hostID,
+            hostKey: "local",
+            hostName: "laptop",
+            environmentID: "env-1"
+        ) == nil)
+
+        let hits = try #require(T3CodeSearchRPC.decodeSearchResponse(
+            data: Data(responseJSON.utf8),
+            expectedRequestID: "req-42",
+            hostID: hostID,
+            hostKey: "local",
+            hostName: "laptop",
+            environmentID: "env-1",
+            projectNamesByID: ["proj-1": "project-a"]
+        ))
+        #expect(hits.count == 1)
+        #expect(hits[0].threadID == "thread-1")
+        #expect(hits[0].title == "Usage pane investigation")
+        #expect(hits[0].projectName == "project-a")
+        #expect(hits[0].snippet == "...usage pane is slow...")
+    }
+
+    @Test("Automatically reloads open webview when host tunnel origin changes")
+    @MainActor
+    func webViewReconcilesChangedTunnelOrigin() async throws {
+        let hostID = UUID()
+        let selection = WorkspaceT3ThreadSelection(
+            hostID: hostID,
+            environmentID: "env-1",
+            threadID: "thread-1"
+        )
+        let callCounter = LoadCallCounter()
+        let model = T3ThreadWebViewModel(
+            selection: selection,
+            hostKey: "remote-reconnect",
+            title: "Reconnect Thread"
+        ) { _ in
+            let attempt = callCounter.next()
+            let port = attempt == 1 ? 45001 : 45002
+            return T3PreparedWebViewEndpoint(
+                origin: URL(string: "http://127.0.0.1:\(port)")!,
+                dataStoreIdentifier: T3CodeHostDataStoreIdentifier
+                    .uuid(forHostKey: "remote-reconnect"),
+                environmentID: "env-1"
+            )
+        }
+        defer { model.shutdown() }
+
+        model.ensureLoaded()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(callCounter.count == 1)
+        #expect(model.loadedOrigin?.absoluteString == "http://127.0.0.1:45001")
+
+        model.reconcileServerOrigin(URL(string: "http://127.0.0.1:45001")!)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(callCounter.count == 1)
+
+        model.reconcileServerOrigin(URL(string: "http://127.0.0.1:45002")!)
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(callCounter.count == 2)
+        #expect(model.loadedOrigin?.absoluteString == "http://127.0.0.1:45002")
     }
 }
 

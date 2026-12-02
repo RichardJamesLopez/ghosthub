@@ -15,6 +15,7 @@ public struct RootView: View {
     @Binding private var isSidePanelVisible: Bool
     @Binding private var columnVisibility: NavigationSplitViewVisibility
     @Binding private var isCommandPalettePresented: Bool
+    @Binding private var isT3ThreadFinderPresented: Bool
     @Binding private var isLogViewerPresented: Bool
     @Binding private var isSettingsPresented: Bool
     @ObservedObject private var settingsStore: SettingsStore
@@ -94,6 +95,7 @@ public struct RootView: View {
         isSidePanelVisible: Binding<Bool> = .constant(false),
         columnVisibility: Binding<NavigationSplitViewVisibility> = .constant(.all),
         isCommandPalettePresented: Binding<Bool> = .constant(false),
+        isT3ThreadFinderPresented: Binding<Bool> = .constant(false),
         isLogViewerPresented: Binding<Bool> = .constant(false),
         isSettingsPresented: Binding<Bool> = .constant(false)
     ) {
@@ -109,6 +111,7 @@ public struct RootView: View {
         _isSidePanelVisible = isSidePanelVisible
         _columnVisibility = columnVisibility
         _isCommandPalettePresented = isCommandPalettePresented
+        _isT3ThreadFinderPresented = isT3ThreadFinderPresented
         _isLogViewerPresented = isLogViewerPresented
         _isSettingsPresented = isSettingsPresented
         _sidebarVisibilityProgress = State(
@@ -836,6 +839,31 @@ public struct RootView: View {
             onOpenT3Thread: { thread in
                 activateT3Thread(thread)
             },
+            onOpenT3ThreadWithSummary: { thread, summary in
+                sessionNavigationRevision &+= 1
+                hideTmuxSession()
+                deactivateHerdrSession()
+                handlers.cancelPendingZellijPresentation?()
+                deactivateZellijSession()
+                deactivateBackendTerminal()
+                if let handler = handlers.openT3ThreadWithSummary {
+                    handler(thread, summary)
+                } else {
+                    handlers.openT3Thread?(thread)
+                }
+            },
+            onOpenT3ThreadInNewWindow: { thread, summary in
+                handlers.openT3ThreadInNewWindow?(thread, summary)
+            },
+            onRemoveWatchedT3Thread: { thread in
+                handlers.removeWatchedT3Thread?(thread)
+            },
+            isT3FinderAvailable: display.isT3FinderAvailable,
+            t3FinderCatalogs: display.t3FinderCatalogs,
+            watchedT3Threads: display.watchedT3Threads,
+            unwatchedT3AttentionCount: display.unwatchedT3AttentionCount,
+            onSearchT3ThreadsOnServers: handlers.searchT3ThreadsOnServers,
+            isT3ThreadFinderPresented: $isT3ThreadFinderPresented,
             onOpenZellijSession: { session in
                 activateZellijSession(session)
             },

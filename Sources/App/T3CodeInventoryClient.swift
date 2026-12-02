@@ -274,25 +274,35 @@ enum T3CodeShellParser {
         let eligible = snapshot.threads.filter { thread in
             thread.deletedAt == nil
                 && thread.archivedAt == nil
-                && thread.settledAt == nil
                 && thread.lineage?.parentThreadId == nil
         }
 
         let pinned = eligible
-            .filter { $0.pinnedAt != nil }
+            .filter { $0.settledAt == nil && $0.pinnedAt != nil }
             .sorted { lhs, rhs in
                 compareOptionalStringsAscending(lhs.pinOrderKey, rhs.pinOrderKey)
                     ?? ((lhs.updatedAt ?? "") > (rhs.updatedAt ?? ""))
             }
 
         let active = eligible
-            .filter { $0.pinnedAt == nil }
+            .filter { $0.settledAt == nil && $0.pinnedAt == nil }
             .sorted { lhs, rhs in
                 compareOptionalStringsAscending(lhs.activeOrderKey, rhs.activeOrderKey)
                     ?? ((lhs.updatedAt ?? "") > (rhs.updatedAt ?? ""))
             }
 
-        let ordered = pinned + active
+        let settled = eligible
+            .filter { $0.settledAt != nil }
+            .sorted { lhs, rhs in
+                let lhsImported = lhs.id.hasPrefix("import:")
+                let rhsImported = rhs.id.hasPrefix("import:")
+                if lhsImported != rhsImported {
+                    return !lhsImported
+                }
+                return (lhs.updatedAt ?? "") > (rhs.updatedAt ?? "")
+            }
+
+        let ordered = pinned + active + settled
         return ordered.map { thread in
             let prCount = max(
                 thread.pullRequests?.count ?? 0,
@@ -313,7 +323,8 @@ enum T3CodeShellParser {
                 needsApproval: thread.pendingRuntimeRequest != nil,
                 pullRequestCount: prCount,
                 branch: thread.branch,
-                updatedAt: thread.updatedAt
+                updatedAt: thread.updatedAt,
+                isImported: thread.id.hasPrefix("import:")
             )
         }
     }
@@ -813,6 +824,9 @@ actor T3CodeHostEndpoint {
 
     private var activeTunnel: T3CodeSSHTunnel?
     private var cachedCookie: HTTPCookie?
+    private var cachedEnvironmentID: String?
+    private var cachedLocalOrigin: URL?
+    private var cachedProjectNamesByID: [String: String] = [:]
     private var inFlightAuthTask: Task<HTTPCookie, Error>?
 
     init(
@@ -895,6 +909,9 @@ actor T3CodeHostEndpoint {
                 environmentID: descriptor.environmentId,
                 serverOrigin: localOrigin.absoluteString
             )
+            cachedEnvironmentID = descriptor.environmentId
+            cachedLocalOrigin = localOrigin
+            cachedProjectNamesByID = T3CodeSearchRPC.parseProjectNames(fromShellSnapshot: data)
             return .available(threads)
         } catch T3CodeEndpointError.cliUnavailable, T3CodeEndpointError.serverUnavailable {
             return .unavailable
@@ -1265,6 +1282,83 @@ actor T3CodeHostEndpoint {
         return data
     }
 
+    /// Queries T3 Code's `orchestration.searchThreads` WebSocket RPC against
+    /// this host's active tunnel/loopback origin. Returns empty on timeout,
+    /// disconnect, or protocol mismatch without failing local search.
+    func searchThreads(
+        query: String,
+        hostID: UUID,
+        hostName: String,
+        limit: Int = 20
+    ) async -> [T3ServerSearchHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2,
+              let origin = cachedLocalOrigin,
+              let environmentID = cachedEnvironmentID,
+              let cookie = cachedCookie,
+              let wsURL = T3CodeSearchRPC.webSocketURL(forOrigin: origin)
+        else {
+            return []
+        }
+
+        let requestID = UUID().uuidString
+        guard let frameText = T3CodeSearchRPC.encodeSearchRequest(
+            requestID: requestID,
+            query: trimmed,
+            limit: limit
+        ) else {
+            return []
+        }
+
+        var request = URLRequest(url: wsURL)
+        request.timeoutInterval = 4
+        request.setValue("\(cookie.name)=\(cookie.value)", forHTTPHeaderField: "Cookie")
+
+        let task = Self.ephemeralURLSession.webSocketTask(with: request)
+        task.resume()
+        defer { task.cancel(with: .normalClosure, reason: nil) }
+
+        do {
+            try await withTaskCancellationHandler {
+                try await task.send(.string(frameText))
+            } onCancel: {
+                task.cancel(with: .goingAway, reason: nil)
+            }
+
+            let deadline = Date().addingTimeInterval(3.5)
+            while Date() < deadline, !Task.isCancelled {
+                let message = try await withTaskCancellationHandler {
+                    try await task.receive()
+                } onCancel: {
+                    task.cancel(with: .goingAway, reason: nil)
+                }
+                let data: Data
+                switch message {
+                case let .string(text):
+                    data = Data(text.utf8)
+                case let .data(raw):
+                    data = raw
+                @unknown default:
+                    continue
+                }
+                if let hits = T3CodeSearchRPC.decodeSearchResponse(
+                    data: data,
+                    expectedRequestID: requestID,
+                    hostID: hostID,
+                    hostKey: hostKey,
+                    hostName: hostName,
+                    environmentID: environmentID,
+                    projectNamesByID: cachedProjectNamesByID
+                ) {
+                    return hits
+                }
+            }
+        } catch {
+            return []
+        }
+        return []
+    }
+
     fileprivate static let ephemeralURLSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieAcceptPolicy = .never
@@ -1326,6 +1420,40 @@ actor T3CodeHostEndpointManager {
         )
     }
 
+    func searchThreads(
+        query: String,
+        targets: [(hostID: UUID, hostKey: String, hostName: String)],
+        limitPerHost: Int = 15
+    ) async -> [T3ServerSearchHit] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2, !targets.isEmpty else { return [] }
+        let endpoints: [(UUID, String, String, T3CodeHostEndpoint)] = targets.compactMap { target in
+            let key = target.hostKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = key.isEmpty ? "local" : key
+            guard let endpoint = endpointsByHostKey[normalized] else { return nil }
+            return (target.hostID, normalized, target.hostName, endpoint)
+        }
+        guard !endpoints.isEmpty else { return [] }
+
+        return await withTaskGroup(of: [T3ServerSearchHit].self) { group in
+            for (hostID, _, hostName, endpoint) in endpoints {
+                group.addTask {
+                    await endpoint.searchThreads(
+                        query: trimmed,
+                        hostID: hostID,
+                        hostName: hostName,
+                        limit: limitPerHost
+                    )
+                }
+            }
+            var combined: [T3ServerSearchHit] = []
+            for await hits in group {
+                combined.append(contentsOf: hits)
+            }
+            return combined
+        }
+    }
+
     func releaseTunnel(forHostKey hostKey: String) async {
         let normalized = hostKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let endpoint = endpointsByHostKey[normalized.isEmpty ? "local" : normalized] else {
@@ -1339,5 +1467,171 @@ actor T3CodeHostEndpointManager {
         for endpoint in endpoints {
             await endpoint.releaseTunnel()
         }
+    }
+}
+
+/// Wire helpers for T3 Code's `orchestration.searchThreads` WebSocket RPC.
+enum T3CodeSearchRPC {
+    private struct RequestEnvelope: Encodable {
+        let _tag = "Request"
+        let id: String
+        let tag = "orchestration.searchThreads"
+        let payload: Payload
+        let headers: [String] = []
+
+        struct Payload: Encodable {
+            let query: String
+            let limit: Int
+            let titlesOnly: Bool
+        }
+    }
+
+    private struct ExitEnvelope: Decodable {
+        let _tag: String
+        let requestId: String?
+        let exit: ExitOutcome?
+    }
+
+    private struct ExitOutcome: Decodable {
+        let _tag: String
+        let value: SearchResultValue?
+    }
+
+    private struct SearchResultValue: Decodable {
+        let matches: [MatchRecord]?
+        let threads: [ThreadStub]?
+    }
+
+    private struct MatchRecord: Decodable {
+        let threadId: String
+        let projectId: String?
+        let snippet: String?
+        let messageCreatedAt: String?
+        let quality: Double?
+        let hits: Int?
+    }
+
+    private struct ThreadStub: Decodable {
+        let id: String
+        let projectId: String?
+        let title: String?
+    }
+
+    private struct ShellProjectsOnly: Decodable {
+        let projects: [Project]?
+
+        struct Project: Decodable {
+            let id: String
+            let title: String?
+            let workspaceRoot: String?
+        }
+    }
+
+    static func webSocketURL(forOrigin origin: URL) -> URL? {
+        guard var components = URLComponents(url: origin, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        switch components.scheme?.lowercased() {
+        case "http":
+            components.scheme = "ws"
+        case "https":
+            components.scheme = "wss"
+        default:
+            return nil
+        }
+        components.path = "/ws"
+        components.queryItems = [
+            URLQueryItem(
+                name: "orchestrationProtocol",
+                value: String(T3CodeShellParser.supportedProtocolVersion)
+            ),
+        ]
+        return components.url
+    }
+
+    static func encodeSearchRequest(
+        requestID: String,
+        query: String,
+        limit: Int = 20,
+        titlesOnly: Bool = false
+    ) -> String? {
+        let clampedLimit = min(max(limit, 1), 50)
+        let envelope = RequestEnvelope(
+            id: requestID,
+            payload: .init(query: query, limit: clampedLimit, titlesOnly: titlesOnly)
+        )
+        guard let data = try? JSONEncoder().encode(envelope) else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func decodeSearchResponse(
+        data: Data,
+        expectedRequestID: String,
+        hostID: UUID,
+        hostKey: String,
+        hostName: String,
+        environmentID: String,
+        projectNamesByID: [String: String] = [:]
+    ) -> [T3ServerSearchHit]? {
+        guard let envelope = try? JSONDecoder().decode(ExitEnvelope.self, from: data),
+              envelope._tag == "Exit",
+              envelope.requestId == expectedRequestID
+        else {
+            return nil
+        }
+        guard envelope.exit?._tag == "Success",
+              let value = envelope.exit?.value
+        else {
+            return []
+        }
+
+        let stubsByThreadID = Dictionary(
+            (value.threads ?? []).map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var seen = Set<String>()
+        var hits: [T3ServerSearchHit] = []
+        for match in value.matches ?? [] {
+            guard seen.insert(match.threadId).inserted else { continue }
+            let stub = stubsByThreadID[match.threadId]
+            let projectID = match.projectId ?? stub?.projectId
+            let cleanedSnippet = match.snippet?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            hits.append(
+                T3ServerSearchHit(
+                    hostID: hostID,
+                    hostKey: hostKey,
+                    hostName: hostName,
+                    environmentID: environmentID,
+                    threadID: match.threadId,
+                    title: stub?.title,
+                    projectName: projectID.flatMap { projectNamesByID[$0] },
+                    snippet: cleanedSnippet.flatMap { $0.isEmpty ? nil : $0 },
+                    messageCreatedAt: match.messageCreatedAt,
+                    quality: match.quality ?? 0,
+                    hits: match.hits ?? 0
+                )
+            )
+        }
+        return hits
+    }
+
+    static func parseProjectNames(fromShellSnapshot data: Data) -> [String: String] {
+        guard let decoded = try? JSONDecoder().decode(ShellProjectsOnly.self, from: data) else {
+            return [:]
+        }
+        var names: [String: String] = [:]
+        for project in decoded.projects ?? [] {
+            let title = project.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let title, !title.isEmpty {
+                names[project.id] = title
+            } else if let root = project.workspaceRoot, !root.isEmpty {
+                names[project.id] = URL(fileURLWithPath: root).lastPathComponent
+            }
+        }
+        return names
     }
 }

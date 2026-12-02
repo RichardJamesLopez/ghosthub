@@ -52,18 +52,24 @@ Four workflows have equal status:
   or Zellij sessions requires a confirmed **Kill Session…** action. Herdr TUI
   **Stop** and **Delete** are separate confirmed actions; **Restart** and
   **Create** are constructive.
-- **Backend terminals (`Sources/BackendTerminal/`):** Herdr Core terminals/tabs
-  and Rex windows share one model (host, kind, address). Display names never
-  identify a terminal. A Herdr Core terminal attaches in its own surface, and
-  desktop tabs render in the read-only split view. A Rex window follows its
-  layout over one `kwt rex control` channel and attaches each pane with
-  `kwt rex attach` inside the split container from `Sources/TerminalSupport/`,
-  always using Ghosthub's pinned kwt (never a `rex` client). Layout changes
-  appear once Rex reports them. The sidebar lists every standalone session on a
-  host in one list labeled **tmux**, **zellij**, **herdr**, **herdr tui**, or
-  **rex**. Sibling navigation walks that whole list in sidebar order and skips
-  stopped Herdr sessions. See
-  [Backend terminals](docs/terminal-sessions.md#backend-terminals).
+- **Backend terminals (`Sources/BackendTerminal/`) and T3 Code threads:** Herdr
+  Core terminals/tabs and Rex windows share one model (host, kind, address).
+  Display names never identify a terminal. A Herdr Core terminal attaches in
+  its own surface, and desktop tabs render in the read-only split view. A Rex
+  window follows its layout over one `kwt rex control` channel and attaches
+  each pane with `kwt rex attach` inside the split container from
+  `Sources/TerminalSupport/`, always using Ghosthub's pinned kwt (never a `rex`
+  client). Layout changes appear once Rex reports them. On macOS, Ghosthub also
+  discovers local and SSH-forwarded T3 Code servers, merges them in the compact
+  **T3** Thread Finder (`Cmd-Shift-T`, caching `/api/orchestration/shell` and
+  querying `orchestration.searchThreads` over WebSocket), and renders
+  explicitly watched threads (`StateHome/t3-watchlist.json`) in isolated
+  per-host `WKWebView` panes. The sidebar lists every standalone session on a
+  host in one list labeled **tmux**, **zellij**, **herdr**, **herdr tui**,
+  **rex**, or **t3**. Sibling navigation walks that whole list in sidebar order
+  and skips stopped Herdr sessions and offline T3 threads. See
+  [Backend terminals](docs/terminal-sessions.md#backend-terminals) and
+  [T3 Code threads](docs/terminal-sessions.md#t3-code-threads).
 - **Rust Linux Rex support:** opens remote Rex windows over the existing SSH
   lease (including SSH over Tailscale), draws Rex's reported tiled layout with
   one libghostty terminal per pane, and sends pane operations over

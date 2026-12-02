@@ -270,6 +270,24 @@ public enum CommandPaletteModel {
                 shortcut: shortcuts[.newRexWindow],
                 action: .applicationShortcut(.newRexWindow)
             ),
+            WorkspaceCommandItem(
+                id: "find-t3-thread",
+                title: "Find T3 Thread…",
+                subtitle: "Search T3 Code threads across hosts and watch one in the sidebar.",
+                keywords: ["t3", "t3code", "thread", "find", "search", "watch"],
+                shortcutAction: .findT3Thread,
+                shortcut: shortcuts[.findT3Thread],
+                action: .applicationShortcut(.findT3Thread)
+            ),
+            WorkspaceCommandItem(
+                id: "close-t3-thread",
+                title: "Close T3 Thread",
+                subtitle: "Close the active T3 Code thread view and remove it from the sidebar.",
+                keywords: ["t3", "t3code", "thread", "close", "unwatch", "remove"],
+                shortcutAction: .closeT3Thread,
+                shortcut: shortcuts[.closeT3Thread],
+                action: .applicationShortcut(.closeT3Thread)
+            ),
         ]
 
         commands.removeAll { command in

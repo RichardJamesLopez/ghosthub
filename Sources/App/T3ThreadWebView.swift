@@ -107,6 +107,7 @@ final class T3ThreadWebViewModel: ObservableObject {
     private let prepareEndpoint: EndpointPreparer
 
     private(set) var webView: WKWebView?
+    private(set) var loadedOrigin: URL?
     private var coordinator: NavigationCoordinator?
     private var loadTask: Task<Void, Never>?
     private var hasStartedLoad = false
@@ -152,10 +153,25 @@ final class T3ThreadWebViewModel: ObservableObject {
         startLoad(forceRepair: forceRepair)
     }
 
+    /// Automatically reloads the webview when a remote host's SSH tunnel
+    /// reconnects on a new loopback port (for example, after laptop sleep or
+    /// a network drop).
+    func reconcileServerOrigin(_ origin: URL) {
+        guard hasStartedLoad,
+              loadTask == nil,
+              let loadedOrigin,
+              loadedOrigin != origin
+        else {
+            return
+        }
+        reload(forceRepair: false)
+    }
+
     func shutdown() {
         loadTask?.cancel()
         loadTask = nil
         hasStartedLoad = false
+        loadedOrigin = nil
         coordinator?.invalidate()
         if let webView {
             webView.stopLoading()
@@ -198,6 +214,7 @@ final class T3ThreadWebViewModel: ObservableObject {
                     loadState = .failed("Unable to build T3 Code thread URL.")
                     return
                 }
+                loadedOrigin = endpoint.origin
                 coordinator?.updateServerOrigin(endpoint.origin)
                 view.load(URLRequest(url: targetURL))
             } catch {
