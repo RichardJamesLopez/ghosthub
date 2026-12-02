@@ -22,14 +22,16 @@ group:
   | **herdr** | live Herdr desktop tab or terminal (macOS) |
   | **herdr tui** | running or stopped session from the older Herdr terminal app |
   | **rex** | window on a running Rex server (experimental) |
+  | **t3** | watched [T3 Code thread](#t3-code-threads) (macOS, Unreleased) |
 
 - **Projects** lists Git worktrees and registered directories backed by tmux
   sessions.
 
-If Herdr, Rex, or Zellij is not installed on a host, nothing extra shows up. You
-can run several multiplexers side by side on the same machine, and each keeps
-its own panes, layout, scrollback, key bindings, and running programs. To change
-backend labels or list sorting, see
+If Herdr, Rex, Zellij, or T3 Code is not running on a host, nothing extra shows
+up (the **T3** finder button stays hidden too unless a host runs T3 Code or you
+have saved watches). You can run several multiplexers side by side on the same
+machine, and each keeps its own panes, layout, scrollback, key bindings, and
+running programs. To change backend labels or list sorting, see
 [Arrange the session list](#arrange-the-session-list).
 
 ![Ghosthub showing tmux, Herdr, and Zellij sessions in one labeled list, with an active Zellij session and its Command Palette actions](/docs/assets/guide-sessions.png)
@@ -282,28 +284,44 @@ supported on Linux yet.
 
 Ghosthub on macOS can host individual [T3 Code](https://github.com/pingdotgg/t3code)
 threads inside embedded web views, so you can watch several threads across your
-Mac and SSH hosts at the same time in separate Ghosthub windows.
+Mac and SSH hosts side by side in separate Ghosthub windows.
 
-### Setup and server lifetime
+The **T3** button in the sidebar header and the T3 commands in the Command
+Palette appear **only** when at least one configured Ghosthub host has a running
+T3 Code server (or you have saved watched threads). If you do not use T3 Code,
+nothing extra shows up.
 
-Ghosthub connects to each configured host's T3 Code server directly rather than
-going through T3 Code Desktop:
+### Setup and keeping sessions alive
 
-- **Your Mac:** Start T3 Code locally (for example, by opening T3 Code Desktop
-  or running `t3 serve`). When T3 Code Desktop owns the local server, quitting
-  T3 Code Desktop stops local threads until you start it again or install T3
-  Code's background service (`t3 up` / `t3 service`).
-- **macOS and Linux SSH hosts:** Add the machine in **Settings → Hosts** as an
-  ordinary SSH host. Ghosthub discovers its running T3 Code server and forwards
-  a local loopback port over Ghosthub's existing SSH connection. T3 Code Desktop
-  does not need to be open on your Mac for remote hosts, and remote T3 servers
-  running detached under systemd with lingering enabled keep working even when
-  your Mac disconnects.
-- **Automatic pairing:** The first time Ghosthub connects to a host's T3 Code
-  server, it mints a pairing token with that host's `t3` CLI, exchanges it for
-  a browser session cookie, and saves the cookie with `0600` permissions under
-  `~/.ghosthub/t3-sessions.json`. Hosts without a running T3 Code server stay
-  silent.
+Ghosthub connects directly to each configured host's T3 Code server over
+loopback (locally) or over Ghosthub's existing SSH connection (remotely). It
+does not read T3 Code Desktop's encrypted remote host list — add any remote
+machine you want to watch in **Settings → Hosts**.
+
+How long a host's T3 Code server stays alive depends on how it was started:
+
+| Setup | Survives quitting T3 Code Desktop? | Survives laptop offline / airplane? | Survives host reboot? |
+| --- | --- | --- | --- |
+| **T3 Desktop-managed** (default) | **No** — quitting T3 Desktop while online stops your local server and any remote SSH servers it launched as `managed`. | **Remote: yes** (detached under PID 1 with `systemd` lingering); local sleeps with your Mac. | **No** |
+| **Background service** (`t3 service install`) | **Yes** — T3 Desktop reuses the service as `external` and never stops it on quit. | **Remote: yes** | **Yes** (`systemd` on Linux / `launchd` on macOS) |
+
+To run Ghosthub with T3 Code standalone (without keeping T3 Code Desktop open,
+and surviving reboots), install T3 Code's background service on each host you
+want to stay always-on:
+
+```sh
+# On your Mac (or on a remote Linux host via its installed t3 binary)
+t3 service install
+```
+
+On Linux hosts with systemd, `t3 service protect` also protects `t3 serve` from
+memory pressure caused by heavy agents. Note that running `t3 service install`
+restarts the host's `t3 serve` process, so run it between active turns.
+
+The first time Ghosthub connects to a host's T3 Code server, it pairs
+automatically using that host's `t3` CLI and saves an isolated per-host browser
+session cookie with `0600` permissions in `~/.ghosthub/t3-sessions.json`. Hosts
+without a running T3 Code server stay silent.
 
 ### Find, watch, and open threads
 
@@ -311,11 +329,11 @@ Because T3 Code can accumulate hundreds of threads and settles finished threads
 automatically, Ghosthub keeps the sidebar uncluttered by showing only the T3
 threads you explicitly watch.
 
-1. Click the **T3** button in the sidebar header (visible once at least one
-   host runs T3 Code or you have saved watches), press ++shift+cmd+t++, or run
-   **Find T3 Thread…** from the Command Palette (++shift+cmd+p++). A dot on the
-   **T3** button signals that an unwatched thread is actively working or waiting
-   for input.
+1. Click the **T3** button next to **Workspaces** in the sidebar header, press
+   ++shift+cmd+t++, or run **Find T3 Thread…** from the Command Palette
+   (++shift+cmd+p++). A small dot on the **T3** button signals that an
+   unwatched thread on one of your hosts is actively working or waiting for
+   input.
 2. Before you type, the finder merges all reachable Ghosthub hosts into two
    groups: **Active & Needs Input** (threads currently working or waiting for
    approval), followed by **Recent** (recently opened watched threads plus
@@ -328,22 +346,27 @@ threads you explicitly watch.
 4. Press ++enter++ to open the selected thread in the current window and add it
    to the sidebar, or press ++cmd+enter++ to open it in a new Ghosthub window.
 
-### Sidebar watchlist and closing
+### Sidebar watchlist, switching, and closing
 
 Every opened T3 thread becomes a persistent **t3** row under its host alongside
 your tmux, Herdr, Zellij, and Rex sessions.
 
+- **Fast switching with reused web views:** Each Ghosthub window keeps one warm
+  web view per host. Switching between two watched threads on the same host
+  navigates inside T3's router without reloading the page, and switching to
+  tmux and back re-attaches the same warm view immediately.
 - **Immune to auto-settlement:** A watched thread stays in your sidebar even
   after T3 Code settles it, and survives Ghosthub restarts.
 - **Offline resilience:** If a host disconnects or its T3 Code server stops,
-  its watched rows remain visible and dimmed as **offline**. When a remote SSH
-  tunnel reconnects on a new local port, any open T3 thread view reloads onto
-  the new tunnel automatically.
-- **Detach vs. stop watching:** Pressing ++cmd+w++ closes only the Ghosthub
-  window or tab — it never removes the thread from the sidebar. To remove a
-  watched thread from the sidebar, hover its row and click **×**, right-click
-  **Remove from Sidebar**, or press ++shift+cmd+delete++ (**Close T3 Thread**)
-  to close the active view and remove it from the sidebar together.
+  its watched rows remain visible and dimmed as **offline**. When your laptop
+  comes back online and Ghosthub's SSH tunnel reconnects on a new local port,
+  any open T3 thread view reloads onto the new tunnel automatically.
+- **Detach vs. stop watching:** Pressing ++cmd+w++ detaches the active view
+  (and closes the window or tab when no view is active) — it never removes a
+  thread from your sidebar. To remove a watched thread from the sidebar, hover
+  its row and click **×**, right-click **Remove from Sidebar**, or press
+  ++shift+cmd+delete++ (**Close T3 Thread**) to close the active view and
+  remove it from the sidebar together.
 - **Non-destructive:** Removing a thread from Ghosthub's sidebar never settles,
   archives, or deletes anything in T3 Code.
 

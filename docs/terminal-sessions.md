@@ -264,14 +264,23 @@ independent T3 Code backend (one `T3CodeHostEndpoint` per durable `hostKey`).
   and fans out debounced `orchestration.searchThreads` WebSocket RPC queries
   (`ws://127.0.0.1:<port>/ws?orchestrationProtocol=2`) in parallel for
   full-text message matches.
-- **Webview lifecycle and reconnect:** Loads `/<environmentId>/<threadId>`,
-  hides T3's left sidebar (`chat_thread_sidebar_open = false` plus hiding
+- **Webview lifecycle, reuse, and reconnect:** Each Ghosthub window retains one
+  warm `WKWebView` per `hostKey` (`retainedT3WebViewModelsByHostKey`), keyed in
+  SwiftUI by `hostID`. Warm endpoints fast-path `prepareWebViewLoad` without
+  redundant SSH probes (`usedFastPath`, falling back to a full probe/repair
+  once on load failure). Switching between watched threads on the same host
+  navigates client-side via `history.pushState` (triggering TanStack Router's
+  push listener with zero document reload), and switching away to tmux or
+  another host hides the view without tearing down the SPA. The page hides T3's
+  left sidebar (`chat_thread_sidebar_open = false` plus hiding
   sidebar/rail/trigger slots), watches KVO `url` changes (including SPA
   `history.replaceState("/pair")`) to trigger automatic session repair, and
   reloads automatically via `reconcileServerOrigin(_:)` if a remote host's SSH
-  tunnel reconnects on a new local port. Removing a watched thread (`×`,
-  context menu, or ++shift+cmd+delete++) updates only Ghosthub's watchlist and
-  never settles, archives, or deletes threads in T3 Code.
+  tunnel reconnects on a new local port. Watchlist writes persist
+  asynchronously off the main thread. Removing a watched thread (`×`, context
+  menu, or ++shift+cmd+delete++) updates only Ghosthub's watchlist (disposing
+  the host's warm `WKWebView` only when no watched threads remain on that host)
+  and never settles, archives, or deletes threads in T3 Code.
 
 ## Native Herdr attachment
 
